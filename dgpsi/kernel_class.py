@@ -3,10 +3,153 @@ from numpy.linalg import LinAlgError, lstsq#, matrix_rank
 from scipy.optimize import minimize, Bounds
 from scipy.linalg import cho_solve, pinvh, cholesky
 from scipy.spatial.distance import pdist
-from .functions import gp, gp_non_parallel, logdet_nb, g, link_gp_matern25_noz_serial, link_gp_matern25_noz_parallel, link_gp_matern25_withz_serial, link_gp_matern25_withz_parallel, link_gp_sexp_noz_serial, link_gp_sexp_noz_parallel, link_gp_sexp_withz_serial, link_gp_sexp_withz_parallel
-from .vecchia import nn, vecchia_llik, vecchia_nllik, get_pred_nn, gp_vecch, gp_vecch_non_parallel, imp_pointers, dK_matrix_nb, K_matrix_nb, preprocess_nn, link_gp_vecch_sexp_noz_parallel, link_gp_vecch_sexp_noz_serial, link_gp_vecch_sexp_withz_parallel, link_gp_vecch_sexp_withz_serial, link_gp_vecch_matern25_noz_parallel, link_gp_vecch_matern25_noz_serial, link_gp_vecch_matern25_withz_parallel, link_gp_vecch_matern25_withz_serial, _loo_exclude_inplace
+from .functions import (
+    gp, gp_non_parallel, logdet_nb, g, link_gp_matern25_noz_serial, link_gp_matern25_noz_parallel,
+    link_gp_matern25_withz_serial, link_gp_matern25_withz_parallel, link_gp_sexp_noz_serial,
+    link_gp_sexp_noz_parallel, link_gp_sexp_withz_serial, link_gp_sexp_withz_parallel,
+    _linked_needs_precision, _training_bounds, _linked_weights, _m52_precision_domain,
+    _m52_precision_rows, _dd_weights, _se_dd_weights, _se_dd_serial, _se_dd_parallel,
+    _linked_serial, _linked_parallel,
+)
+from .vecchia import (
+    nn, vecchia_llik, vecchia_nllik, get_pred_nn, gp_vecch, gp_vecch_non_parallel,
+    imp_pointers, dK_matrix_nb, K_matrix_nb, preprocess_nn, _loo_exclude_inplace,
+    link_gp_vecchia_serial, link_gp_vecchia_parallel,
+    link_gp_vecch_sexp_noz_serial, link_gp_vecch_sexp_noz_parallel,
+    link_gp_vecch_sexp_withz_serial, link_gp_vecch_sexp_withz_parallel,
+    link_gp_vecch_matern25_noz_serial, link_gp_vecch_matern25_noz_parallel,
+    link_gp_vecch_matern25_withz_serial, link_gp_vecch_matern25_withz_parallel,
+)
 from .utils import get_thread
 from .vecchia import prepare_vecchia_pairs, vecchia_llik_pairs
+
+
+def _check_prediction_input(x, rows=None):
+    if x.ndim != 2 or not np.isfinite(x).all():
+        raise ValueError('Prediction inputs must be finite two-dimensional arrays')
+    if rows is not None and len(x) != rows:
+        raise ValueError('Global inputs must have the same number of rows as the query')
+    return x.shape[1]
+
+
+def _check_linked_moments(m, v, *, rows=None):
+    if m.ndim != 2 or m.shape != v.shape:
+        raise ValueError('Gaussian input means and variances must be matching two-dimensional arrays')
+    if rows is not None and len(m) != rows:
+        raise ValueError('Global and local queries must have the same number of rows')
+    if not (np.isfinite(m) & np.isfinite(v) & (v >= 0.)).all():
+        raise ValueError('Require finite input means and finite nonnegative input variances')
+    return m.shape[1]
+
+
+def _check_prediction_lengths(kernels):
+    lengths = []
+    for node in kernels:
+        length = np.asarray(node.length)
+        d = node.input.shape[1] + (0 if node.global_input is None else node.global_input.shape[1])
+        if length.ndim != 1 or len(length) not in (1, d):
+            raise ValueError('Provide one length or one length per trained input')
+        lengths.append(length)
+    if lengths:
+        values = np.concatenate(lengths)
+        if not (np.isfinite(values).all() and (values > 0.).all()):
+            raise ValueError('Require finite positive length')
+
+
+def _check_linked_width(node, local_width, global_width):
+    trained_global = 0 if node.global_input is None else node.global_input.shape[1]
+    if local_width != node.input.shape[1] or global_width != trained_global:
+        raise ValueError('Query dimensions must agree with the trained GP')
+
+
+def _dense_linked_prediction(node, m, v, parallel):
+    """Reuse fitted weights until the training arrays or hyperparameters change."""
+    arrays = (node.input, node.global_input, node.Rchol, node.Rinv_y, node.Rinv)
+    scale, nugget = float(node.scale[0]), float(node.nugget[0])
+    parameters = (node.name, scale, nugget)
+    sexp = node.name == 'sexp'
+    cache = node.__dict__.get('_linked_plan')
+    if (cache is None or parameters != cache['parameters']
+            or any(a is not b for a, b in zip(arrays, cache['arrays']))
+            or not np.array_equal(node.length, cache['length'])):
+        sites = node.input if node.global_input is None else np.column_stack((node.input, node.global_input))
+        x = np.ascontiguousarray(sites, dtype=np.float64)
+        length = np.broadcast_to(node.length, x.shape[1]).astype(np.float64)
+        chol = np.ascontiguousarray(node.Rchol, dtype=np.float64)
+        alpha = np.ascontiguousarray(node.Rinv_y, dtype=np.float64)
+        sensitive = _linked_needs_precision(x, length, chol, alpha, scale, nugget)
+        cache = dict(arrays=arrays, parameters=parameters, length=node.length.copy(), sites=x)
+        if sexp and sensitive:
+            weights = _se_dd_weights(chol, alpha, scale, x, length)
+            cache['se_precision'] = (length, alpha, weights, scale, nugget)
+        else:
+            inverse = np.ascontiguousarray(node.Rinv, dtype=np.float64)
+            weights = _linked_weights(alpha, inverse, scale, sexp)
+            cache['data'] = (length, 1 / length, _training_bounds(x), chol, alpha,
+                             inverse, weights, scale, nugget)
+            cache['domain'] = None if sexp else _m52_precision_domain(sensitive, nugget)
+        node._linked_plan = cache
+
+    x = cache['sites']
+    if 'se_precision' in cache:
+        predict = _se_dd_parallel if parallel else _se_dd_serial
+        return predict(x, m, v, cache['se_precision'])
+    predict = _linked_parallel if parallel else _linked_serial
+    data = cache['data']
+    if cache['domain'] is not None:
+        length, _, bounds, chol, alpha, _, _, _, _ = data
+        selected = _m52_precision_rows(m, v, length, bounds, cache['domain'])
+        if np.any(selected):
+            if 'matern_weights' not in cache:
+                cache['matern_weights'] = _dd_weights(chol, alpha, scale)
+            return predict(sexp, x, m, v, data, cache['matern_weights'], selected)
+    return predict(sexp, x, m, v, data)
+
+
+def _linkgp_prediction(node, m, v, z, global_moments=None):
+    """Predict from local, Gaussian global, and fixed global inputs in training-column order."""
+    m_z, v_z = (None, None) if global_moments is None else global_moments
+    if m_z is not None:
+        m = np.concatenate((m, m_z), axis=1)
+        v = np.concatenate((v, v_z), axis=1)
+    parallel = len(m) > get_thread()
+    if node.vecch or node.Rchol is None or node.name not in ('sexp', 'matern2.5'):
+        sites = node.input if node.global_input is None else np.column_stack((node.input, node.global_input))
+        length = np.broadcast_to(node.length, sites.shape[1]).astype(np.float64)
+        if not node.vecch:
+            split = m.shape[1]
+            local = length[:split]
+            if node.name == 'sexp':
+                local = 1. / local
+                if z is None:
+                    predict = link_gp_sexp_noz_parallel if parallel else link_gp_sexp_noz_serial
+                else:
+                    predict = link_gp_sexp_withz_parallel if parallel else link_gp_sexp_withz_serial
+            elif z is None:
+                predict = link_gp_matern25_noz_parallel if parallel else link_gp_matern25_noz_serial
+            else:
+                predict = link_gp_matern25_withz_parallel if parallel else link_gp_matern25_withz_serial
+            if z is None:
+                return predict(m, v, sites, node.Rinv, node.Rinv_y, node.scale[0], local, node.nugget[0])
+            return predict(m, v, z, sites[:, :split], sites[:, split:], node.Rinv, node.Rinv_y,
+                           node.scale[0], local, 1. / length[split:], node.nugget[0])
+    if z is not None:
+        m = np.concatenate((m, z), axis=1)
+        v = np.concatenate((v, np.zeros_like(z)), axis=1)
+    m = np.ascontiguousarray(m, dtype=np.float64)
+    v = np.ascontiguousarray(v, dtype=np.float64)
+    if not node.vecch:
+        return _dense_linked_prediction(node, m, v, parallel)
+    if len(m) == 0:
+        return np.empty(0), np.empty(0)
+    neighbors = get_pred_nn(m / length, sites / length, node.pred_m, method=node.nn_method)
+    if global_moments is None and node.loo_state:
+        neighbors = _loo_exclude_inplace(neighbors)
+    predict = link_gp_vecchia_parallel if parallel else link_gp_vecchia_serial
+    return predict(node.name == 'sexp', m, v, sites, neighbors, node.output,
+                   node.scale[0], length, node.nugget[0], node.W_diag, validate=False)
+
+
 class kernel:
     """
     Class that defines the GPs in the DGP hierarchy.
@@ -150,6 +293,7 @@ class kernel:
     def __getstate__(self):
         state = self.__dict__.copy()
         state.pop('_pair_cache', None)
+        state.pop('_linked_plan', None)
         return state
 
     def __setstate__(self, state):
@@ -790,137 +934,11 @@ class kernel:
             tuple: a tuple of two 1d-arrays giving the means and variances at the testing input data positions (that are 
             represented by predictive means and variances).
         """
-        num_x, num_thread = m.shape[0], get_thread()
-        parallel = True if num_x > num_thread else False
-        if self.vecch:
-            if z is not None:
-                x = np.concatenate((m, z),1)
-                w = np.concatenate((self.input, self.global_input),1)
-            else:
-                x = m
-                w = self.input
-            NNarray = get_pred_nn(x/self.length, w/self.length, self.pred_m, method = self.nn_method)
-            if self.loo_state:
-                NNarray = _loo_exclude_inplace(NNarray)
-            nugget_diag = self.W_diag
-            scale = self.scale[0]
-            nugget = self.nugget[0]
-            y = self.output
-            w1 = self.input
-
-            if self.name == "sexp":
-                Dw = w1.shape[1]
-                if z is None:
-                    length_w = np.full(Dw, self.length[0], dtype=np.float64) if len(self.length) == 1 else self.length
-                    inv_len_w = 1.0 / length_w
-
-                    if parallel:
-                        return link_gp_vecch_sexp_noz_parallel(m, v, w1, NNarray, y, scale, length_w, inv_len_w, nugget, nugget_diag)
-                    else:
-                        return link_gp_vecch_sexp_noz_serial(m, v, w1, NNarray, y, scale, length_w, inv_len_w, nugget, nugget_diag)
-                else:
-                    Dz = z.shape[1]
-                    length_full = np.full(Dw + Dz, self.length[0], dtype=np.float64) if len(self.length) == 1 else self.length
-                    length_w = length_full[:Dw]
-                    length_z = length_full[Dw:Dw + Dz]
-                    inv_len_w = 1.0 / length_w
-                    inv_len_z = 1.0 / length_z
-
-                    if parallel:
-                        return link_gp_vecch_sexp_withz_parallel(m, v, z, w1, self.global_input, NNarray, y, scale, length_full, inv_len_w, inv_len_z, nugget, nugget_diag)
-                    else:
-                        return link_gp_vecch_sexp_withz_serial(m, v, z, w1, self.global_input, NNarray, y, scale, length_full, inv_len_w, inv_len_z, nugget, nugget_diag)
-
-            # ===== matern2.5 =====
-            Dw = w1.shape[1]
-            if z is None:
-                length_w = np.full(Dw, self.length[0], dtype=np.float64) if len(self.length) == 1 else self.length
-
-                if parallel:
-                    return link_gp_vecch_matern25_noz_parallel(m, v, w1, NNarray, y, scale, length_w, nugget, nugget_diag)
-                else:
-                    return link_gp_vecch_matern25_noz_serial(m, v, w1, NNarray, y, scale, length_w, nugget, nugget_diag)
-            else:
-                Dz = z.shape[1]
-                length_full = np.full(Dw + Dz, self.length[0], dtype=np.float64) if len(self.length) == 1 else self.length
-                length_w = length_full[:Dw]
-                length_z = length_full[Dw:Dw + Dz]
-                inv_len_z = 1.0 / length_z
-
-                if parallel:
-                    return link_gp_vecch_matern25_withz_parallel(m, v, z, w1, self.global_input, NNarray, y, scale, length_full, length_w, inv_len_z, nugget, nugget_diag)
-                else:
-                    return link_gp_vecch_matern25_withz_serial(m, v, z, w1, self.global_input, NNarray, y, scale, length_full, length_w, inv_len_z, nugget, nugget_diag)
-        else:
-            w1 = self.input
-            Rinv = self.Rinv
-            Rinv_y = self.Rinv_y
-            scale = self.scale[0]
-            nugget = self.nugget[0]
-            if self.name == "sexp":
-                Dw = w1.shape[1]
-                if z is None:
-                    if len(self.length) == 1:
-                        length_w = np.full(Dw, self.length[0], dtype=np.float64)
-                    else:
-                        length_w = self.length
-
-                    inv_len_w = 1.0 / length_w
-
-                    if parallel:
-                        m2, v2 = link_gp_sexp_noz_parallel(m, v, w1, Rinv, Rinv_y, scale, inv_len_w, nugget) 
-                    else:
-                        m2, v2 = link_gp_sexp_noz_serial(m, v, w1, Rinv, Rinv_y, scale, inv_len_w, nugget)
-                    return m2, v2
-
-                else:
-                    Dz = z.shape[1]
-                    if len(self.length) == 1:
-                        length_full = np.full(Dw + Dz, self.length[0], dtype=np.float64)
-                    else:
-                        length_full = self.length
-
-                    length_w = length_full[:Dw]
-                    length_z = length_full[Dw:Dw + Dz]
-                    inv_len_w = 1.0 / length_w
-                    inv_len_z = 1.0 / length_z
-
-                    if parallel:
-                        m2, v2 = link_gp_sexp_withz_parallel(m, v, z, self.input, self.global_input, Rinv, Rinv_y, scale, inv_len_w, inv_len_z, nugget)  # CHANGED
-                    else:
-                        m2, v2 = link_gp_sexp_withz_serial(m, v, z, self.input, self.global_input, Rinv, Rinv_y, scale, inv_len_w, inv_len_z, nugget)    # CHANGED
-                    return m2, v2
-            else:
-                Dw = w1.shape[1]
-                if z is None:
-                    if len(self.length) == 1:
-                        length_w = np.full(Dw, self.length[0], dtype=np.float64)
-                    else:
-                        length_w = self.length
-
-                    if parallel:
-                        m2, v2 = link_gp_matern25_noz_parallel(m, v, w1, Rinv, Rinv_y, scale, length_w, nugget)
-                    else:
-                        m2, v2 = link_gp_matern25_noz_serial(m, v, w1, Rinv, Rinv_y, scale, length_w, nugget)
-                    return m2, v2
-
-                else:
-                    Dz = z.shape[1]
-                    if len(self.length) == 1:
-                        length_full = np.full(Dw + Dz, self.length[0], dtype=np.float64)
-                    else:
-                        length_full = self.length
-
-                    length_w = length_full[:Dw]
-                    length_z = length_full[Dw:Dw + Dz]
-
-                    inv_len_z = 1.0 / length_z
-
-                    if parallel:
-                        m2, v2 = link_gp_matern25_withz_parallel(m, v, z, self.input, self.global_input, Rinv, Rinv_y, scale, length_w, inv_len_z, nugget)
-                    else:
-                        m2, v2 = link_gp_matern25_withz_serial(m, v, z, self.input, self.global_input, Rinv, Rinv_y, scale, length_w, inv_len_z, nugget)
-                    return m2, v2
+        local = _check_linked_moments(m, v)
+        fixed = 0 if z is None else _check_prediction_input(z, len(m))
+        _check_linked_width(self, local, fixed)
+        _check_prediction_lengths((self,))
+        return _linkgp_prediction(self, m, v, z)
 
     def linkgp_prediction_full(self,m,v,m_z,v_z,z):
         """Make linked GP predictions with additional input also generated by GPs/DGPs. 
@@ -941,130 +959,21 @@ class kernel:
             tuple: a tuple of two 1d-arrays giving the means and variances at the testing input data positions (that are 
             represented by predictive means and variances).
         """
-        num_x, num_thread = m.shape[0], get_thread()
-        parallel = True if num_x > num_thread else False
-        m=np.concatenate((m,m_z),axis=1)
-        v=np.concatenate((v,v_z),axis=1)
-        k = m_z.shape[1]
-        overall_input=np.concatenate((self.input,self.global_input[:,:k]),axis=1)
-        if self.vecch:
-            if z is not None:
-                x = np.concatenate((m, z),1)
-                w = np.concatenate((self.input, self.global_input),1)
-            else:
-                x = m
-                w = overall_input
-            NNarray = get_pred_nn(x/self.length, w/self.length, self.pred_m, method = self.nn_method)
-            nugget_diag = self.W_diag
-            scale = self.scale[0]
-            nugget = self.nugget[0]
-
-            Dw = overall_input.shape[1]
-            Dz = 0 if z is None else z.shape[1]
-
-            # ---- length expansion (match your style) ----
-            if len(self.length) == 1:
-                length_full = np.full(Dw + Dz, self.length[0], dtype=np.float64)
-            else:
-                length_full = np.asarray(self.length, dtype=np.float64)
-
-            if self.name == "sexp":
-                # sexp needs inv_len_w, inv_len2_w, inv_len_z, and length_full for local K
-                if z is None:
-                    length_w = length_full
-                    inv_len_w = 1.0 / length_w
-                    if parallel:
-                        return link_gp_vecch_sexp_noz_parallel(m, v, overall_input, NNarray, self.output, scale, length_w, inv_len_w, nugget, nugget_diag)
-                    else:
-                        return link_gp_vecch_sexp_noz_serial(m, v, overall_input, NNarray, self.output, scale, length_w, inv_len_w, nugget, nugget_diag)
-                else:
-                    length_w = length_full[:Dw]
-                    inv_len_w = 1.0 / length_w
-
-                    length_z = length_full[Dw:Dw + Dz]
-                    inv_len_z = 1.0 / length_z
-
-                    if parallel:
-                        return link_gp_vecch_sexp_withz_parallel(
-                            m, v, z, overall_input, self.global_input[:, k:], NNarray, self.output, scale, length_full, inv_len_w, inv_len_z, nugget, nugget_diag)
-                    else:
-                        return link_gp_vecch_sexp_withz_serial(m, v, z, overall_input, self.global_input[:, k:], NNarray, self.output, scale, length_full, inv_len_w, inv_len_z, nugget, nugget_diag)
-            else:
-                # matern2.5 needs (length_w, inv_len_w, inv_len2_w, len2/3/4_w) + inv_len_z + length_full
-                if z is None:
-                    length_w = length_full
-                    if parallel:
-                        return link_gp_vecch_matern25_noz_parallel(m, v, overall_input, NNarray, self.output, scale, length_w, nugget, nugget_diag)
-                    else:
-                        return link_gp_vecch_matern25_noz_serial(m, v, overall_input, NNarray, self.output, scale, length_w, nugget, nugget_diag)
-                else:
-                    length_w = length_full[:Dw]
-
-                    length_z = length_full[Dw:Dw + Dz]
-                    inv_len_z = 1.0 / length_z
-
-                    if parallel:
-                        return link_gp_vecch_matern25_withz_parallel(m, v, z, overall_input, self.global_input[:, k:], NNarray, self.output, scale, length_full, length_w, inv_len_z, nugget, nugget_diag)
-                    else:
-                        return link_gp_vecch_matern25_withz_serial(m, v, z, overall_input, self.global_input[:, k:], NNarray, self.output, scale, length_full, length_w, inv_len_z, nugget, nugget_diag)
-        else:
-            Rinv = self.Rinv
-            Rinv_y = self.Rinv_y
-            scale = self.scale[0]
-            nugget = self.nugget[0]
-
-            Dw = overall_input.shape[1]
-            Dz = 0 if z is None else z.shape[1]
-
-            if len(self.length) == 1:
-                length_full = np.full(Dw + Dz, self.length[0], dtype=np.float64)
-            else:
-                length_full = np.asarray(self.length, dtype=np.float64)
-
-            if self.name == "sexp":
-                if z is None:
-                    length_w = length_full
-                    inv_len_w = 1.0 / length_w
-
-                    if parallel:
-                        return link_gp_sexp_noz_parallel(m, v, overall_input, Rinv, Rinv_y, scale, inv_len_w, nugget)
-                    else:
-                        return link_gp_sexp_noz_serial(m, v, overall_input, Rinv, Rinv_y, scale, inv_len_w, nugget)
-                else:
-                    length_w = length_full[:Dw]
-                    length_z = length_full[Dw:Dw + Dz]
-                    inv_len_w = 1.0 / length_w
-                    inv_len_z = 1.0 / length_z
-
-                    if parallel:
-                        return link_gp_sexp_withz_parallel(m, v, z, overall_input, self.global_input[:, k:], Rinv, Rinv_y, scale, inv_len_w, inv_len_z, nugget)
-                    else:
-                        return link_gp_sexp_withz_serial(m, v, z, overall_input, self.global_input[:, k:], Rinv, Rinv_y, scale, inv_len_w, inv_len_z, nugget)
-            # ---------- matern2.5 ----------
-            else:
-                if z is None:
-                    length_w = length_full
-
-                    if parallel:
-                        return link_gp_matern25_noz_parallel(m, v, overall_input, Rinv, Rinv_y, scale, length_w, nugget)
-                    else:
-                        return link_gp_matern25_noz_serial(m, v, overall_input, Rinv, Rinv_y, scale, length_w, nugget)
-                else:
-                    length_w = length_full[:Dw]
-                    length_z = length_full[Dw:Dw + Dz]
-
-                    inv_len_z = 1.0 / length_z
-
-                    if parallel:
-                        return link_gp_matern25_withz_parallel(m, v, z, overall_input, self.global_input[:, k:], Rinv, Rinv_y, scale, length_w, inv_len_z, nugget)
-                    else:
-                        return link_gp_matern25_withz_serial(m, v, z, overall_input, self.global_input[:, k:], Rinv, Rinv_y, scale, length_w, inv_len_z, nugget)
+        local = _check_linked_moments(m, v)
+        fixed = 0 if z is None else _check_prediction_input(z, len(m))
+        if (m_z is None) != (v_z is None):
+            raise ValueError('Provide global Gaussian means and variances together')
+        uncertain = 0 if m_z is None else _check_linked_moments(m_z, v_z, rows=len(m))
+        _check_linked_width(self, local, uncertain + fixed)
+        _check_prediction_lengths((self,))
+        return _linkgp_prediction(self, m, v, z, (m_z, v_z))
 
     def compute_stats(self):
         """Compute and store key statistics for the GP predictions
         """
         R=self.k_matrix()
         n = self.output.shape[0]
+        self.__dict__.pop('_linked_plan', None)
         self.Rchol=None
         #U, s, Vh = np.linalg.svd(R)
         #self.Rinv=Vh.T@np.diag(s**-1)@U.T
