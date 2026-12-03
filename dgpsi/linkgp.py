@@ -273,7 +273,8 @@ class lgp:
             x = [x] + [[None] * n for n in self.num_model]
         if len(x) != self.L:
             raise ValueError('Provide global inputs for each layer of the linked model')
-        _check_prediction_input(x[0])
+        if x[0].ndim != 2:
+            raise ValueError('The testing input has to be a numpy 2d-array')
         for inputs, num in zip(x[1:], self.num_model):
             if inputs is None or len(inputs) != num:
                 raise ValueError('Provide one global input matrix or None per emulator')

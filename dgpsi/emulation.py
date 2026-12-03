@@ -20,12 +20,18 @@ def _prediction_columns(index):
 
 
 def _check_dgp_query(x, root_layers):
-    _check_prediction_input(x)
+    if x.ndim != 2:
+        raise ValueError('The testing input has to be a numpy 2d-array')
+    used = np.zeros(x.shape[1], dtype=bool)
     kernels = []
     for layer in root_layers:
         for node in layer:
             _check_linked_width(node, len(_prediction_columns(node.input_dim)), len(_prediction_columns(node.connect)))
+            used[node.input_dim] = True
+            if node.connect is not None:
+                used[node.connect] = True
             kernels.append(node)
+    _check_prediction_input(x if used.all() else x[:, used])
     _check_prediction_lengths(kernels)
 
 
