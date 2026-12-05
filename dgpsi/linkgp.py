@@ -1,8 +1,20 @@
 import numpy as np
 from .imputation import imputer
+from .kernel_class import (
+    _check_prediction_input, _check_prediction_lengths, _check_linked_moments, _check_linked_width,
+)
+from .functions import _mixture_variance
 import copy
 from .utils import have_same_shape
 from contextlib import contextmanager
+
+def _check_deterministic_query(x, z, kernels):
+    local = _check_prediction_input(x)
+    fixed = 0 if z is None else _check_prediction_input(z, len(x))
+    for node in kernels:
+        _check_linked_width(node, local, fixed)
+    _check_prediction_lengths(kernels)
+
 
 class container:
     """
@@ -257,14 +269,15 @@ class lgp:
                        corresponding to samples of size **N** * **sample_size**.
 
         """
-        if isinstance(x, list) and len(x)!=self.L:
-            raise Exception('When test input is given as a list, it must contain global inputs to the all layers (even with no global inputs to internal layers). Set None as the global input to the internal models if they have no global inputs.')
-        elif not isinstance(x, list):
-            if x.ndim==1:
-                raise Exception('The testing input has to be a numpy 2d-array.')
-            x=[x]
-            for num in self.num_model:
-                x.append([None]*num) 
+        if not isinstance(x, list):
+            x = [x] + [[None] * n for n in self.num_model]
+        if len(x) != self.L:
+            raise ValueError('Provide global inputs for each layer of the linked model')
+        if x[0].ndim != 2:
+            raise ValueError('The testing input has to be a numpy 2d-array')
+        for inputs, num in zip(x[1:], self.num_model):
+            if inputs is None or len(inputs) != num:
+                raise ValueError('Provide one global input matrix or None per emulator')
         if method=='mean_var':
             sample_size=1
         mean_pred=[]
@@ -290,7 +303,7 @@ class lgp:
                     m_l,v_l=[], []
                     if method=='sampling':
                         sample_l=[]
-                if l==0:
+                if l==0 and self.L>1:
                     for k in range(n_model):
                         model=layer[k]
                         if isinstance(model.local_input_idx, list):
@@ -316,36 +329,42 @@ class lgp:
                 elif l==self.L-1:
                     for k in range(n_model):
                         model=layer[k]
-                        if isinstance(model.local_input_idx, list):
-                            if len(model.local_input_idx)!=self.L-1:
-                                raise Exception('local_input_idx should be a list that has length of %i.' % (self.L-1))
-                            else:
-                                local_input_idx = model.local_input_idx
+                        if l==0:
+                            if isinstance(model.local_input_idx, list):
+                                raise ValueError('Select first-layer inputs with a one-dimensional array')
+                            input_lk = x[0][:, model.local_input_idx]
+                            m_input_lk = v_input_lk = external_input_lk = None
                         else:
-                            local_input_idx=[None]*(self.L-2)
-                            local_input_idx.append(model.local_input_idx)
-                        external_input_lk=x[l][k]
-                        m_input_lk, v_input_lk = [], []
-                        for i in range(l):
-                            idx = local_input_idx[i]
-                            if idx is not None:
-                                m_input_lk.append( m_l_next[i][:,idx] )
-                                v_input_lk.append( v_l_next[i][:,idx] )
-                        m_input_lk, v_input_lk = np.concatenate(m_input_lk, axis=1), np.concatenate(v_input_lk, axis=1)
-                        #m_input_lk, v_input_lk = None if not m_input_lk else np.concatenate(m_input_lk, axis=1), None if not v_input_lk else np.concatenate(v_input_lk, axis=1)
+                            input_lk = None
+                            if isinstance(model.local_input_idx, list):
+                                if len(model.local_input_idx)!=self.L-1:
+                                    raise Exception('local_input_idx should be a list that has length of %i.' % (self.L-1))
+                                else:
+                                    local_input_idx = model.local_input_idx
+                            else:
+                                local_input_idx=[None]*(self.L-2)
+                                local_input_idx.append(model.local_input_idx)
+                            external_input_lk=x[l][k]
+                            m_input_lk, v_input_lk = [], []
+                            for i in range(l):
+                                idx = local_input_idx[i]
+                                if idx is not None:
+                                    m_input_lk.append( m_l_next[i][:,idx] )
+                                    v_input_lk.append( v_l_next[i][:,idx] )
+                            m_input_lk, v_input_lk = np.concatenate(m_input_lk, axis=1), np.concatenate(v_input_lk, axis=1)
                         if model.type=='gp':
-                            m_lk, v_lk=self.gp_pred(None,m_input_lk,v_input_lk,external_input_lk,model.structure,m)
+                            m_lk, v_lk=self.gp_pred(input_lk,m_input_lk,v_input_lk,external_input_lk,model.structure,m)
                             if method=='sampling':
                                 row_num, col_num = np.shape(m_lk)
                                 sample_lk=np.random.normal(m_lk,np.sqrt(v_lk),size=(sample_size, row_num, col_num)).transpose(2,1,0)
                         elif model.type=='dgp':
-                            m_one_before_lk, v_one_before_lk, m_lk, v_lk = self.dgp_pred(None,m_input_lk,v_input_lk,external_input_lk,model.structure,m)
+                            m_one_before_lk, v_one_before_lk, m_lk, v_lk = self.dgp_pred(input_lk,m_input_lk,v_input_lk,external_input_lk,model.structure,m)
                             if method=='sampling':
                                 row_num, col_num = np.shape(m_lk)
                                 sample_lk=np.empty((col_num, row_num, sample_size))
                                 for count, kernel in enumerate(model.structure[-1]):
                                     if kernel.type=='gp':
-                                        sample_lk[count,]=np.random.normal(m_lk[:,[count]],np.sqrt(v_one_before_lk[:,[count]]),size=(row_num,sample_size))
+                                        sample_lk[count,]=np.random.normal(m_lk[:,[count]],np.sqrt(v_lk[:,[count]]),size=(row_num,sample_size))
                                     elif kernel.type=='likelihood':
                                         dgp_sample=np.random.normal(m_one_before_lk,np.sqrt(v_one_before_lk),size=(sample_size, m_one_before_lk.shape[0], m_one_before_lk.shape[1]))
                                         sample_lk[count,]=np.array([kernel.sampling(dgp_sample[i][:,kernel.input_dim]) for i in range(sample_size)]).T
@@ -412,10 +431,10 @@ class lgp:
         if method=='mean_var':
             if full_layer:
                 mu=[[np.mean(i,axis=0) for i in zip(*case_m)] for case_m in zip(*mean_pred)]
-                sigma2=[[np.mean(np.square(i)+j,axis=0)-np.mean(i,axis=0)**2 for i,j in zip(zip(*case_m),zip(*case_v))] for case_m, case_v in zip(zip(*mean_pred),zip(*variance_pred))]
+                sigma2=[[_mixture_variance(i, j) for i,j in zip(zip(*case_m),zip(*case_v))] for case_m, case_v in zip(zip(*mean_pred),zip(*variance_pred))]
             else:
                 mu=[np.mean(i,axis=0) for i in zip(*mean_pred)]
-                sigma2=[np.mean(np.square(i)+j,axis=0)-np.mean(i,axis=0)**2 for i, j in zip(zip(*mean_pred),zip(*variance_pred))]
+                sigma2=[_mixture_variance(i, j) for i, j in zip(zip(*mean_pred),zip(*variance_pred))]
             return mu, sigma2
         elif method=='sampling':
             if full_layer:
@@ -430,11 +449,9 @@ class lgp:
         """
         structure.pred_m = m_pred
         if x is None:
-        #    if m is None:
-        #        m,v=structure.gp_prediction(x=z,z=None)
-        #    else:
             m,v=structure.linkgp_prediction(m=m,v=v,z=z)
         else:
+            _check_deterministic_query(x, z, (structure,))
             m,v=structure.gp_prediction(x=x,z=z)
         return m.reshape(-1,1),v.reshape(-1,1)
     
@@ -442,16 +459,10 @@ class lgp:
     def dgp_pred(x,m,v,z,structure,pred_m):
         """Compute predictive mean and variance from a DGP (DGP+likelihood) emulator when the testing input is either deterministic or normally distributed.
         """
-        if x is None:
-        #    if m is None:
-        #        M = len(z)
-        #    else:
-            M=len(m)
-        else:
-            M=len(x)
+        if x is not None:
+            _check_deterministic_query(x, z, structure[0])
+        M = len(m) if x is None else len(x)
         L=len(structure)
-        internal_idx=structure[0][0].input_dim
-        external_idx=structure[0][0].connect
         for l in range(L):
             layer=structure[l]
             n_kerenl=len(layer)
@@ -466,9 +477,6 @@ class lgp:
                     kernel=layer[k]
                     kernel.pred_m = pred_m
                     if x is None:
-                    #    if m is None:
-                    #        m_k,v_k=kernel.gp_prediction(x=z,z=None)
-                    #    else:
                         m_k,v_k=kernel.linkgp_prediction(m=m,v=v,z=z)
                     else:
                         m_k,v_k=kernel.gp_prediction(x=x,z=z)
@@ -482,27 +490,21 @@ class lgp:
                         kernel.pred_m = pred_m
                         if kernel.connect is not None:
                             if x is None:
-                            #    if m is None:
-                            #        m_k,v_k=kernel.linkgp_prediction(m=m_k_in,v=v_k_in,z=z[:,kernel.connect])
-                            #    else:
-                                if external_idx is None:
-                                    idx=np.where(kernel.connect[:, None] == internal_idx[None, :])[1]
-                                    m_k,v_k=kernel.linkgp_prediction_full(m=m_k_in,v=v_k_in,m_z=m[:,idx],v_z=v[:,idx],z=None)
+                                D=np.shape(m)[1]
+                                idx1,idx2=kernel.connect[kernel.connect<=(D-1)],kernel.connect[kernel.connect>(D-1)]
+                                if idx1.size==0:
+                                    m_k,v_k=kernel.linkgp_prediction(m=m_k_in,v=v_k_in,z=z[:,idx2-D])
+                                elif idx2.size==0:
+                                    m_k,v_k=kernel.linkgp_prediction_full(m=m_k_in,v=v_k_in,m_z=m[:,idx1],v_z=v[:,idx1],z=None)
                                 else:
-                                    idx1 = np.where(kernel.connect[:, None] == internal_idx[None, :])[1]
-                                    idx2 = np.where(kernel.connect[:, None] == external_idx[None, :])[1]
-                                    if idx1.size==0:
-                                        m_k,v_k=kernel.linkgp_prediction(m=m_k_in,v=v_k_in,z=z[:,idx2])
-                                    elif idx2.size==0:
-                                        m_k,v_k=kernel.linkgp_prediction_full(m=m_k_in,v=v_k_in,m_z=m[:,idx1],v_z=v[:,idx1],z=None)
-                                    else:
-                                        m_k,v_k=kernel.linkgp_prediction_full(m=m_k_in,v=v_k_in,m_z=m[:,idx1],v_z=v[:,idx1],z=z[:,idx2])
+                                    m_k,v_k=kernel.linkgp_prediction_full(m=m_k_in,v=v_k_in,m_z=m[:,idx1],v_z=v[:,idx1],z=z[:,idx2-D])
                             else:
                                 m_k,v_k=kernel.linkgp_prediction(m=m_k_in,v=v_k_in,z=x[:,kernel.connect])
                         else:
                             m_k,v_k=kernel.linkgp_prediction(m=m_k_in,v=v_k_in,z=None)
                         likelihood_gp_mean[:,k],likelihood_gp_var[:,k]=m_k,v_k
                     elif kernel.type=='likelihood':
+                        _check_linked_moments(m_k_in, v_k_in)
                         m_k,v_k=kernel.prediction(m=m_k_in,v=v_k_in)
                         likelihood_gp_mean[:,k],likelihood_gp_var[:,k]=m_k,v_k
             else:
@@ -512,9 +514,6 @@ class lgp:
                     m_k_in,v_k_in=overall_test_input_mean[:,kernel.input_dim],overall_test_input_var[:,kernel.input_dim]
                     if kernel.connect is not None:
                         if x is None:
-                        #    if m is None:
-                        #        m_k,v_k=kernel.linkgp_prediction(m=m_k_in,v=v_k_in,z=z[:,kernel.connect])
-                        #    else:
                             D=np.shape(m)[1]
                             idx1,idx2=kernel.connect[kernel.connect<=(D-1)],kernel.connect[kernel.connect>(D-1)]
                             if idx1.size==0:
@@ -530,5 +529,3 @@ class lgp:
                     overall_test_output_mean[:,k],overall_test_output_var[:,k]=m_k,v_k
                 overall_test_input_mean,overall_test_input_var=overall_test_output_mean,overall_test_output_var
         return overall_test_input_mean, overall_test_input_var, likelihood_gp_mean, likelihood_gp_var
-
-         

@@ -2,8 +2,11 @@ from numba import njit, prange, config, set_num_threads
 import numpy as np
 from numpy.random import randn
 from math import sqrt, exp, fabs, log
-from .functions import _Jij_sexp_scaled, _sexp_kvec_invlen, _compute_denoms_from_vs_scaled, _Jii_matern25, _Jij_matern25, _matern25_I1d, _matern25_kvec_invlen, K_matrix_nb, K_sexp_nb, K_matern25_nb, _m5_log_pair, SQRT5, FIVE_THIRDS
-from .functions import _m52opt_workspace, _m52opt_query, _m52opt_query_withz
+from .functions import (
+    K_matrix_nb, K_sexp_nb, K_matern25_nb, _m5_log_pair, _linked_needs_precision,
+    _se_dd_weights, _se_dd_query, _training_bounds, _m52_precision_domain,
+    _m52_use_precision, _m52_dd_query, _dd_weights, _linked_weights, _linked_query,
+)
 from .chol_backend import forward_solve_inplace, chol_solve_vec_inplace, chol_inv_eye
 from scipy.sparse import csr_matrix
 try:
@@ -1374,7 +1377,7 @@ def forward_substitute(L_data, L_indices, L_indptr, b):
                 break  # Only one diagonal element per row, so can break after processing it
     return x
 
-# linked gp prediction (sexp, vecchia)
+
 
 @njit(cache=True, fastmath=False, inline='never')
 def _gp_vecch_deterministic_row(m, z, w1, global_w1, NNarray, y,
@@ -1445,696 +1448,131 @@ def _gp_vecch_deterministic_row(m, z, w1, global_w1, NNarray, y,
         variance = 0.0
     return mean, scale * variance
 
-@njit(cache=False, fastmath=True)
+@njit
+def _local_linked_moments(sexp, x, m, v, ell, inv_length, L, alpha, K, scale, nugget):
+    guarded = _linked_needs_precision(x, ell, L, alpha, scale, nugget)
+    if sexp and guarded:
+        W = _se_dd_weights(L, alpha, scale, x, ell)
+        return _se_dd_query(x, m, v, ell, alpha, W, scale, nugget)
+    limits = _training_bounds(x)
+    if not sexp:
+        domain = _m52_precision_domain(guarded, nugget)
+        if domain is not None and _m52_use_precision(m, v, ell, limits, domain):
+            W = _dd_weights(L, alpha, scale)
+            return _m52_dd_query(x, m, v, ell, L, alpha, W, scale, nugget)
+    inverse = np.ascontiguousarray(chol_inv_eye(K, L, len(x)))
+    W = _linked_weights(alpha, inverse, scale, sexp)
+    return _linked_query(sexp, x, m, v, ell, inv_length, limits, L, alpha, inverse, W, scale, nugget,
+                         validate=False)
+
+
+def _linked_vecchia_batch(sexp, m, v, x, neighbors, y, scale, length, nugget, nugget_diag,
+                          validate=True):
+    """Apply the analytical posterior locally to each prediction neighborhood."""
+    m = np.asarray(m, dtype=np.float64)
+    v = np.asarray(v, dtype=np.float64)
+    length = np.asarray(length, dtype=np.float64)
+    mean = np.empty(len(m))
+    variance = np.empty(len(m))
+    scale, nugget = np.float64(scale), np.float64(nugget)
+    if validate:
+        if m.shape != v.shape or m.shape[1] != x.shape[1]:
+            raise ValueError('Gaussian mean and variance dimensions must match the training inputs')
+        if not np.isfinite(m).all() or not (np.isfinite(v) & (v >= 0.)).all():
+            raise ValueError('Require finite input means and finite nonnegative input variances')
+        if len(length) != 1 and len(length) != x.shape[1]:
+            raise ValueError('Provide one length or one length per trained input')
+        if not (np.isfinite(length) & (length > 0.)).all():
+            raise ValueError('Require finite positive length')
+        if len(length) == 1 and x.shape[1] > 1:
+            length = np.full(x.shape[1], length[0])
+    inv_length = 1.0 / length
+    k = neighbors.shape[1]
+    for t in prange(len(m)):
+        if k == 0 or not np.any(v[t]):
+            mean[t], variance[t] = _gp_vecch_deterministic_row(
+                m, None, x, None, neighbors, y, scale, length, nugget, nugget_diag,
+                'sexp' if sexp else 'matern2.5', t)
+            continue
+        idx = neighbors[t]
+        sites = np.empty((k, x.shape[1]))
+        alpha = np.empty(k)
+        noise = np.empty(k)
+        for i in range(k):
+            sites[i] = x[idx[i]]
+            alpha[i] = y[idx[i], 0]
+            noise[i] = nugget * nugget_diag[idx[i]]
+        K = K_sexp_nb(sites, length, noise) if sexp else K_matern25_nb(sites, length, noise)
+        L = np.linalg.cholesky(K)
+        chol_solve_vec_inplace(L, alpha, k)
+        mean[t], raw = _local_linked_moments(sexp, sites, m[t], v[t], length, inv_length,
+                                     L, alpha, K, scale, nugget)
+        variance[t] = np.maximum(raw, 0.0)
+    return mean, variance
+
+
+link_gp_vecchia_serial = njit(_linked_vecchia_batch)
+link_gp_vecchia_parallel = njit(parallel=True)(_linked_vecchia_batch)
+
+
+
+@njit
+def _join_linked_globals(m, v, z, w, global_w):
+    return (np.concatenate((m, z), axis=1), np.concatenate((v, np.zeros_like(z)), axis=1),
+            np.concatenate((w, global_w), axis=1))
+
+
+@njit
 def link_gp_vecch_sexp_noz_serial(m, v, w1, NNarray, y,
                                  scale, length_w, inv_len_w,
                                  nugget, nugget_diag):
-    n_pred, d = m.shape
-    m_new = np.empty(n_pred, dtype=np.float64)
-    v_new = np.empty(n_pred, dtype=np.float64)
-    k = NNarray.shape[1]
+    return link_gp_vecchia_serial(True, m, v, w1, NNarray, y, scale, length_w, nugget, nugget_diag)
 
-    for t in range(n_pred):
-        
-        for kk in range(d):
-            if v[t, kk] != 0.0:
-                break
-        else:
-            m_new[t], v_new[t] = _gp_vecch_deterministic_row(
-                m, None, w1, None, NNarray, y, scale, length_w,
-                nugget, nugget_diag, "sexp", t)
-            continue
 
-        idx = NNarray[t]
-
-        wi = np.empty((k, w1.shape[1]), dtype=np.float64)
-        yi = np.empty(k, dtype=np.float64)
-        nug0 = np.empty(k, dtype=np.float64) 
-        for a in range(k):
-            ia = idx[a]
-            yi[a] = y[ia, 0]
-            nug0[a] = nugget * nugget_diag[ia]
-            for j in range(w1.shape[1]):
-                wi[a, j] = w1[ia, j]
-
-        Ki = K_sexp_nb(wi, length_w, nug0)
-        L = np.linalg.cholesky(Ki)
-
-        alpha = yi
-
-        #chol_solve_inplace(L, alpha, k)
-        chol_solve_vec_inplace(L, alpha, k)
-
-        #Kinv = np.linalg.solve(Ki, np.eye(k))
-        Kinv = chol_inv_eye(Ki, L, k)
-
-        denI = np.empty(d, dtype=np.float64)
-        denJ = np.empty(d, dtype=np.float64)
-
-        ms = np.empty(d, dtype=np.float64)
-        vs = np.empty(d, dtype=np.float64)
-        for kk in range(d):
-            inv = inv_len_w[kk]
-            ms[kk] = m[t, kk] * inv
-            vs[kk] = v[t, kk] * (inv * inv)
-
-        I_coef1, J_coef1 = _compute_denoms_from_vs_scaled(vs, denI, denJ)
-
-        IR = 0.0
-        quad = 0.0
-        tr = 0.0
-
-        for i in range(k):
-            expo = 0.0
-            for kk in range(d):
-                xi = wi[i, kk] * inv_len_w[kk]
-                diff = xi - ms[kk]
-                expo += diff * diff * denI[kk]
-            Ii = I_coef1 * exp(-expo)
-
-            ai = alpha[i]
-            IR += Ii * ai
-
-            Jii = _Jij_sexp_scaled(wi, i, i, ms, denJ, inv_len_w, J_coef1)
-            tr += Kinv[i, i] * Jii
-            quad += Jii * ai * ai
-
-            for j in range(i):
-                Jij = _Jij_sexp_scaled(wi, i, j, ms, denJ, inv_len_w, J_coef1)
-                tr += 2.0 * Kinv[i, j] * Jij
-                quad += 2.0 * Jij * ai * alpha[j]
-
-        m_new[t] = IR
-        v_new[t] = abs(quad - IR * IR + scale * (1.0 + nugget - tr))
-
-    return m_new, v_new
-
-@njit(cache=False, parallel=True, fastmath=True)
+@njit
 def link_gp_vecch_sexp_noz_parallel(m, v, w1, NNarray, y,
                                    scale, length_w, inv_len_w,
                                    nugget, nugget_diag):
-    n_pred, d = m.shape
-    m_new = np.empty(n_pred, dtype=np.float64)
-    v_new = np.empty(n_pred, dtype=np.float64)
-    k = NNarray.shape[1]
+    return link_gp_vecchia_parallel(True, m, v, w1, NNarray, y, scale, length_w, nugget, nugget_diag)
 
-    for t in prange(n_pred):
-        
-        for kk in range(d):
-            if v[t, kk] != 0.0:
-                break
-        else:
-            m_new[t], v_new[t] = _gp_vecch_deterministic_row(
-                m, None, w1, None, NNarray, y, scale, length_w,
-                nugget, nugget_diag, "sexp", t)
-            continue
 
-        idx = NNarray[t]
-
-        wi = np.empty((k, w1.shape[1]), dtype=np.float64)
-        yi = np.empty(k, dtype=np.float64)
-        nug0 = np.empty(k, dtype=np.float64) 
-        for a in range(k):
-            ia = idx[a]
-            yi[a] = y[ia, 0]
-            nug0[a] = nugget * nugget_diag[ia]
-            for j in range(w1.shape[1]):
-                wi[a, j] = w1[ia, j]
-
-        Ki = K_sexp_nb(wi, length_w, nug0)
-        L = np.linalg.cholesky(Ki)
-
-        alpha = yi
-        #chol_solve_inplace(L, alpha, k)
-        chol_solve_vec_inplace(L, alpha, k)
-
-        #Kinv = np.linalg.solve(Ki, np.eye(k))
-        Kinv = chol_inv_eye(Ki, L, k)
-
-        denI = np.empty(d, dtype=np.float64)
-        denJ = np.empty(d, dtype=np.float64)
-
-        ms = np.empty(d, dtype=np.float64)
-        vs = np.empty(d, dtype=np.float64)
-        for kk in range(d):
-            inv = inv_len_w[kk]
-            ms[kk] = m[t, kk] * inv
-            vs[kk] = v[t, kk] * (inv * inv)
-
-        I_coef1, J_coef1 = _compute_denoms_from_vs_scaled(vs, denI, denJ)
-
-        IR = 0.0
-        quad = 0.0
-        tr = 0.0
-
-        for i in range(k):
-            expo = 0.0
-            for kk in range(d):
-                xi = wi[i, kk] * inv_len_w[kk]
-                diff = xi - ms[kk]
-                expo += diff * diff * denI[kk]
-            Ii = I_coef1 * exp(-expo)
-
-            ai = alpha[i]
-            IR += Ii * ai
-
-            Jii = _Jij_sexp_scaled(wi, i, i, ms, denJ, inv_len_w, J_coef1)
-            tr += Kinv[i, i] * Jii
-            quad += Jii * ai * ai
-
-            for j in range(i):
-                Jij = _Jij_sexp_scaled(wi, i, j, ms, denJ, inv_len_w, J_coef1)
-                tr += 2.0 * Kinv[i, j] * Jij
-                quad += 2.0 * Jij * ai * alpha[j]
-
-        m_new[t] = IR
-        v_new[t] = abs(quad - IR * IR + scale * (1.0 + nugget - tr))
-
-    return m_new, v_new
-
-# ============================================================
-# SEXP: z is not None
-# ============================================================
-
-@njit(cache=False, fastmath=True)
+@njit
 def link_gp_vecch_sexp_withz_serial(m, v, z, w1, global_w1, NNarray, y,
                                    scale, length_full, inv_len_w, inv_len_z,
                                    nugget, nugget_diag):
-    n_pred, d = m.shape
-    Dz = z.shape[1]
-    Dw = w1.shape[1]
-    k = NNarray.shape[1]
+    m, v, w1 = _join_linked_globals(m, v, z, w1, global_w1)
+    return link_gp_vecchia_serial(True, m, v, w1, NNarray, y, scale, length_full, nugget, nugget_diag)
 
-    m_new = np.empty(n_pred, dtype=np.float64)
-    v_new = np.empty(n_pred, dtype=np.float64)
 
-    for t in range(n_pred):
-        
-        for kk in range(d):
-            if v[t, kk] != 0.0:
-                break
-        else:
-            m_new[t], v_new[t] = _gp_vecch_deterministic_row(
-                m, z, w1, global_w1, NNarray, y, scale, length_full,
-                nugget, nugget_diag, "sexp", t)
-            continue
-
-        idx = NNarray[t]
-
-        wi = np.empty((k, Dw), dtype=np.float64)
-        gi = np.empty((k, Dz), dtype=np.float64)
-        yi = np.empty(k, dtype=np.float64)
-        xfull = np.empty((k, Dw + Dz), dtype=np.float64)
-        nug0 = np.empty(k, dtype=np.float64)
-
-        for a in range(k):
-            ia = idx[a]
-            yi[a] = y[ia, 0]
-            nug0[a] = nugget * nugget_diag[ia]
-
-            for j in range(Dw):
-                val = w1[ia, j]
-                wi[a, j] = val
-                xfull[a, j] = val
-
-            for j in range(Dz):
-                val = global_w1[ia, j]
-                gi[a, j] = val
-                xfull[a, Dw + j] = val
-
-        Ki = K_sexp_nb(xfull, length_full, nug0)
-        L = np.linalg.cholesky(Ki)
-
-        alpha = yi
-
-        #chol_solve_inplace(L, alpha, k)
-        chol_solve_vec_inplace(L, alpha, k)
-
-        #Kinv = np.linalg.solve(Ki, np.eye(k))
-        Kinv = chol_inv_eye(Ki, L, k)
-
-        Izi = _sexp_kvec_invlen(gi, z[t], inv_len_z)
-
-        denI = np.empty(d, dtype=np.float64)
-        denJ = np.empty(d, dtype=np.float64)
-
-        ms = np.empty(d, dtype=np.float64)
-        vs = np.empty(d, dtype=np.float64)
-        for kk in range(d):
-            inv = inv_len_w[kk]
-            ms[kk] = m[t, kk] * inv
-            vs[kk] = v[t, kk] * (inv * inv)
-
-        I_coef1, J_coef1 = _compute_denoms_from_vs_scaled(vs, denI, denJ)
-
-        IR = 0.0
-        quad = 0.0
-        tr = 0.0
-
-        for i in range(k):
-            expo = 0.0
-            for kk in range(d):
-                xi = wi[i, kk] * inv_len_w[kk]
-                diff = xi - ms[kk]
-                expo += diff * diff * denI[kk]
-            Ii = I_coef1 * exp(-expo)
-
-            si = Izi[i]
-            ai = alpha[i]
-            IR += (Ii * si) * ai
-
-            Jii = _Jij_sexp_scaled(wi, i, i, ms, denJ, inv_len_w, J_coef1) * (si * si)
-            tr += Kinv[i, i] * Jii
-            quad += Jii * ai * ai
-
-            for j in range(i):
-                sj = Izi[j]
-                Jij = _Jij_sexp_scaled(wi, i, j, ms, denJ, inv_len_w, J_coef1) * (si * sj)
-                tr += 2.0 * Kinv[i, j] * Jij
-                quad += 2.0 * Jij * ai * alpha[j]
-
-        m_new[t] = IR
-        v_new[t] = abs(quad - IR * IR + scale * (1.0 + nugget - tr))
-
-    return m_new, v_new
-
-@njit(cache=False, parallel=True, fastmath=True)
+@njit
 def link_gp_vecch_sexp_withz_parallel(m, v, z, w1, global_w1, NNarray, y,
                                      scale, length_full, inv_len_w, inv_len_z,
                                      nugget, nugget_diag):
-    n_pred, d = m.shape
-    Dz = z.shape[1]
-    Dw = w1.shape[1]
-    k = NNarray.shape[1]
-
-    m_new = np.empty(n_pred, dtype=np.float64)
-    v_new = np.empty(n_pred, dtype=np.float64)
-
-    for t in prange(n_pred):
-        
-        for kk in range(d):
-            if v[t, kk] != 0.0:
-                break
-        else:
-            m_new[t], v_new[t] = _gp_vecch_deterministic_row(
-                m, z, w1, global_w1, NNarray, y, scale, length_full,
-                nugget, nugget_diag, "sexp", t)
-            continue
-
-        idx = NNarray[t]
-
-        wi = np.empty((k, Dw), dtype=np.float64)
-        gi = np.empty((k, Dz), dtype=np.float64)
-        yi = np.empty(k, dtype=np.float64)
-        xfull = np.empty((k, Dw + Dz), dtype=np.float64)
-        nug0 = np.empty(k, dtype=np.float64)
-
-        for a in range(k):
-            ia = idx[a]
-            yi[a] = y[ia, 0]
-            nug0[a] = nugget * nugget_diag[ia]
-
-            for j in range(Dw):
-                val = w1[ia, j]
-                wi[a, j] = val
-                xfull[a, j] = val
-
-            for j in range(Dz):
-                val = global_w1[ia, j]
-                gi[a, j] = val
-                xfull[a, Dw + j] = val
-
-        Ki = K_sexp_nb(xfull, length_full, nug0)
-        L = np.linalg.cholesky(Ki)
-
-        alpha = yi
-        #chol_solve_inplace(L, alpha, k)
-        chol_solve_vec_inplace(L, alpha, k)
-
-        #Kinv = np.linalg.solve(Ki, np.eye(k))
-        Kinv = chol_inv_eye(Ki, L, k)
-
-        Izi = _sexp_kvec_invlen(gi, z[t], inv_len_z)
-
-        denI = np.empty(d, dtype=np.float64)
-        denJ = np.empty(d, dtype=np.float64)
-
-        ms = np.empty(d, dtype=np.float64)
-        vs = np.empty(d, dtype=np.float64)
-        for kk in range(d):
-            inv = inv_len_w[kk]
-            ms[kk] = m[t, kk] * inv
-            vs[kk] = v[t, kk] * (inv * inv)
-
-        I_coef1, J_coef1 = _compute_denoms_from_vs_scaled(vs, denI, denJ)
-
-        IR = 0.0
-        quad = 0.0
-        tr = 0.0
-
-        for i in range(k):
-            expo = 0.0
-            for kk in range(d):
-                xi = wi[i, kk] * inv_len_w[kk]
-                diff = xi - ms[kk]
-                expo += diff * diff * denI[kk]
-            Ii = I_coef1 * exp(-expo)
-
-            si = Izi[i]
-            ai = alpha[i]
-            IR += (Ii * si) * ai
-
-            Jii = _Jij_sexp_scaled(wi, i, i, ms, denJ, inv_len_w, J_coef1) * (si * si)
-            tr += Kinv[i, i] * Jii
-            quad += Jii * ai * ai
-
-            for j in range(i):
-                sj = Izi[j]
-                Jij = _Jij_sexp_scaled(wi, i, j, ms, denJ, inv_len_w, J_coef1) * (si * sj)
-                tr += 2.0 * Kinv[i, j] * Jij
-                quad += 2.0 * Jij * ai * alpha[j]
-
-        m_new[t] = IR
-        v_new[t] = abs(quad - IR * IR + scale * (1.0 + nugget - tr))
-
-    return m_new, v_new
-
-# ============================================================
-# MATERN2.5: z is None
-# ============================================================
-
-@njit(cache=True, fastmath=False)
-def _m52vecch_guarded_zero(wi, mean, variance, length):
-    """Keep the scalar log-kernel guard when a deterministic t*t may overflow.
-
-    Positive variances, including arbitrarily small positive values, always
-    retain the prepared moment route. No input distribution is rounded.
-    """
-    for d in range(len(mean)):
-        if variance[d] == 0.0:
-            for i in range(wi.shape[0]):
-                if abs((mean[d] - wi[i, d]) / length[d]) > 1e150:
-                    return True
-    return False
+    m, v, w1 = _join_linked_globals(m, v, z, w1, global_w1)
+    return link_gp_vecchia_parallel(True, m, v, w1, NNarray, y, scale, length_full, nugget, nugget_diag)
 
 
-@njit(cache=True, fastmath=False)
-def _m52vecch_scalar_contract(mean, variance, wi, inverse, alpha, length, weights):
-    """Preserved scalar contraction for extreme deterministic coordinates only."""
-    inv_len = 1.0 / length
-    inv_len2 = inv_len * inv_len
-    len2 = length * length
-    len3 = len2 * length
-    len4 = len2 * len2
-    IR = 0.0
-    quad = 0.0
-    tr = 0.0
-    for i in range(wi.shape[0]):
-        Ii = 1.0
-        for d in range(len(mean)):
-            Ii *= _matern25_I1d(wi[i, d], mean[d], variance[d],
-                               length[d], inv_len[d], inv_len2[d])
-        si = weights[i]
-        ai = alpha[i]
-        IR += (Ii * si) * ai
-        Jii = _Jii_matern25(wi, i, mean, variance, length,
-                           inv_len, inv_len2, len2, len3, len4) * (si * si)
-        tr += inverse[i, i] * Jii
-        quad += Jii * ai * ai
-        for j in range(i):
-            Jij = _Jij_matern25(wi, i, j, mean, variance, length,
-                               inv_len, inv_len2, len2, len3, len4) * (si * weights[j])
-            tr += 2.0 * inverse[i, j] * Jij
-            quad += 2.0 * Jij * ai * alpha[j]
-    return IR, quad, tr
-
-
-@njit(cache=False, fastmath=True)
+@njit
 def link_gp_vecch_matern25_noz_serial(m, v, w1, NNarray, y, scale, length_w, nugget, nugget_diag):
-
-    n_pred, d = m.shape
-    Dw = w1.shape[1]
-    k = NNarray.shape[1]
-
-    m_new = np.empty(n_pred, dtype=np.float64)
-    v_new = np.empty(n_pred, dtype=np.float64)
+    return link_gp_vecchia_serial(False, m, v, w1, NNarray, y, scale, length_w, nugget, nugget_diag)
 
 
-    
-    workspace = _m52opt_workspace(k, d)
-    for t in range(n_pred):
-        
-        for kk in range(d):
-            if v[t, kk] != 0.0:
-                break
-        else:
-            m_new[t], v_new[t] = _gp_vecch_deterministic_row(
-                m, None, w1, None, NNarray, y, scale, length_w,
-                nugget, nugget_diag, "matern2.5", t)
-            continue
-
-        idx = NNarray[t]
-
-        wi = np.empty((k, Dw), dtype=np.float64)
-        yi = np.empty(k, dtype=np.float64)
-        nug0 = np.empty(k, dtype=np.float64)
-        for a in range(k):
-            ia = idx[a]
-            yi[a] = y[ia, 0]
-            nug0[a] = nugget * nugget_diag[ia]
-            for j in range(Dw):
-                wi[a, j] = w1[ia, j]
-
-        Ki = K_matern25_nb(wi, length_w, nug0)
-        L = np.linalg.cholesky(Ki)
-
-        alpha = yi
-        
-        #chol_solve_inplace(L, alpha, k)
-        chol_solve_vec_inplace(L, alpha, k)
-
-        #Kinv = np.linalg.solve(Ki, np.eye(k))
-        Kinv = chol_inv_eye(Ki, L, k)
-
-        
-        if _m52vecch_guarded_zero(wi, m[t], v[t], length_w):
-            IR, quad, tr = _m52vecch_scalar_contract(
-                m[t], v[t], wi, Kinv, alpha, length_w, np.ones(k))
-        else:
-            IR, quad, tr = _m52opt_query(
-                m[t], v[t], wi, Kinv, alpha, length_w, workspace)
-
-        m_new[t] = IR
-        v_new[t] = abs(quad - IR * IR + scale * (1.0 + nugget - tr))
-
-    return m_new, v_new
-
-
-@njit(cache=False, parallel=True, fastmath=True)
+@njit
 def link_gp_vecch_matern25_noz_parallel(m, v, w1, NNarray, y, scale, length_w, nugget, nugget_diag):
-    n_pred, d = m.shape
-    Dw = w1.shape[1]
-    k = NNarray.shape[1]
-
-    m_new = np.empty(n_pred, dtype=np.float64)
-    v_new = np.empty(n_pred, dtype=np.float64)
+    return link_gp_vecchia_parallel(False, m, v, w1, NNarray, y, scale, length_w, nugget, nugget_diag)
 
 
-    for t in prange(n_pred):
-        
-        for kk in range(d):
-            if v[t, kk] != 0.0:
-                break
-        else:
-            m_new[t], v_new[t] = _gp_vecch_deterministic_row(
-                m, None, w1, None, NNarray, y, scale, length_w,
-                nugget, nugget_diag, "matern2.5", t)
-            continue
-
-        
-        workspace = _m52opt_workspace(k, d)
-        idx = NNarray[t]
-
-        wi = np.empty((k, Dw), dtype=np.float64)
-        yi = np.empty(k, dtype=np.float64)
-        nug0 = np.empty(k, dtype=np.float64)
-        for a in range(k):
-            ia = idx[a]
-            yi[a] = y[ia, 0]
-            nug0[a] = nugget * nugget_diag[ia]
-            for j in range(Dw):
-                wi[a, j] = w1[ia, j]
-
-        Ki = K_matern25_nb(wi, length_w, nug0)
-        L = np.linalg.cholesky(Ki)
-
-        alpha = yi
-        
-        #chol_solve_inplace(L, alpha, k)
-        chol_solve_vec_inplace(L, alpha, k)
-
-        #Kinv = np.linalg.solve(Ki, np.eye(k))
-        Kinv = chol_inv_eye(Ki, L, k)
-
-        
-        if _m52vecch_guarded_zero(wi, m[t], v[t], length_w):
-            IR, quad, tr = _m52vecch_scalar_contract(
-                m[t], v[t], wi, Kinv, alpha, length_w, np.ones(k))
-        else:
-            IR, quad, tr = _m52opt_query(
-                m[t], v[t], wi, Kinv, alpha, length_w, workspace)
-
-        m_new[t] = IR
-        v_new[t] = abs(quad - IR * IR + scale * (1.0 + nugget - tr))
-
-    return m_new, v_new
-
-# ============================================================
-# MATERN2.5: z is not None
-# ============================================================
-
-@njit(cache=False, fastmath=True)
+@njit
 def link_gp_vecch_matern25_withz_serial(m, v, z, w1, global_w1, NNarray, y, scale, length_full, length_w, inv_len_z, nugget, nugget_diag):
-    n_pred, d = m.shape
-    Dz = z.shape[1]
-    Dw = w1.shape[1]
-    k = NNarray.shape[1]
-
-    m_new = np.empty(n_pred, dtype=np.float64)
-    v_new = np.empty(n_pred, dtype=np.float64)
+    m, v, w1 = _join_linked_globals(m, v, z, w1, global_w1)
+    return link_gp_vecchia_serial(False, m, v, w1, NNarray, y, scale, length_full, nugget, nugget_diag)
 
 
-    
-    workspace = _m52opt_workspace(k, d)
-    for t in range(n_pred):
-        
-        for kk in range(d):
-            if v[t, kk] != 0.0:
-                break
-        else:
-            m_new[t], v_new[t] = _gp_vecch_deterministic_row(
-                m, z, w1, global_w1, NNarray, y, scale, length_full,
-                nugget, nugget_diag, "matern2.5", t)
-            continue
-
-        idx = NNarray[t]
-
-        wi = np.empty((k, Dw), dtype=np.float64)
-        gi = np.empty((k, Dz), dtype=np.float64)
-        yi = np.empty(k, dtype=np.float64)
-        xfull = np.empty((k, Dw + Dz), dtype=np.float64)
-        nug0 = np.empty(k, dtype=np.float64)
-
-        for a in range(k):
-            ia = idx[a]
-            yi[a] = y[ia, 0]
-            nug0[a] = nugget * nugget_diag[ia]
-            for j in range(Dw):
-                val = w1[ia, j]
-                wi[a, j] = val
-                xfull[a, j] = val
-
-            for j in range(Dz):
-                val = global_w1[ia, j]
-                gi[a, j] = val
-                xfull[a, Dw + j] = val
-
-        Ki = K_matern25_nb(xfull, length_full, nug0)
-        L = np.linalg.cholesky(Ki)
-
-        alpha = yi
-        #chol_solve_inplace(L, alpha, k)
-        chol_solve_vec_inplace(L, alpha, k)
-
-        #Kinv = np.linalg.solve(Ki, np.eye(k))
-        Kinv = chol_inv_eye(Ki, L, k)
-
-        
-        if _m52vecch_guarded_zero(wi, m[t], v[t], length_w):
-            weights = _matern25_kvec_invlen(gi, z[t], inv_len_z)
-            IR, quad, tr = _m52vecch_scalar_contract(
-                m[t], v[t], wi, Kinv, alpha, length_w, weights)
-        else:
-            IR, quad, tr = _m52opt_query_withz(
-                m[t], v[t], z[t], wi, gi, Kinv, alpha,
-                length_w, inv_len_z, workspace)
-
-        m_new[t] = IR
-        v_new[t] = abs(quad - IR * IR + scale * (1.0 + nugget - tr))
-
-    return m_new, v_new
-
-
-@njit(cache=False, parallel=True, fastmath=True)
+@njit
 def link_gp_vecch_matern25_withz_parallel(m, v, z, w1, global_w1, NNarray, y, scale, length_full, length_w, inv_len_z, nugget, nugget_diag):
-    n_pred, d = m.shape
-    Dz = z.shape[1]
-    Dw = w1.shape[1]
-    k = NNarray.shape[1]
+    m, v, w1 = _join_linked_globals(m, v, z, w1, global_w1)
+    return link_gp_vecchia_parallel(False, m, v, w1, NNarray, y, scale, length_full, nugget, nugget_diag)
 
-    m_new = np.empty(n_pred, dtype=np.float64)
-    v_new = np.empty(n_pred, dtype=np.float64)
-
-
-    for t in prange(n_pred):
-        
-        for kk in range(d):
-            if v[t, kk] != 0.0:
-                break
-        else:
-            m_new[t], v_new[t] = _gp_vecch_deterministic_row(
-                m, z, w1, global_w1, NNarray, y, scale, length_full,
-                nugget, nugget_diag, "matern2.5", t)
-            continue
-
-        
-        workspace = _m52opt_workspace(k, d)
-        idx = NNarray[t]
-
-        wi = np.empty((k, Dw), dtype=np.float64)
-        gi = np.empty((k, Dz), dtype=np.float64)
-        yi = np.empty(k, dtype=np.float64)
-        xfull = np.empty((k, Dw + Dz), dtype=np.float64)
-        nug0 = np.empty(k, dtype=np.float64)
-
-        for a in range(k):
-            ia = idx[a]
-            yi[a] = y[ia, 0]
-            nug0[a] = nugget * nugget_diag[ia]
-            for j in range(Dw):
-                val = w1[ia, j]
-                wi[a, j] = val
-                xfull[a, j] = val
-
-            for j in range(Dz):
-                val = global_w1[ia, j]
-                gi[a, j] = val
-                xfull[a, Dw + j] = val
-
-        Ki = K_matern25_nb(xfull, length_full, nug0)
-        L = np.linalg.cholesky(Ki)
-
-        alpha = yi
-        #chol_solve_inplace(L, alpha, k)
-        chol_solve_vec_inplace(L, alpha, k)
-
-        #Kinv = np.linalg.solve(Ki, np.eye(k))
-        Kinv = chol_inv_eye(Ki, L, k)
-
-        
-        if _m52vecch_guarded_zero(wi, m[t], v[t], length_w):
-            weights = _matern25_kvec_invlen(gi, z[t], inv_len_z)
-            IR, quad, tr = _m52vecch_scalar_contract(
-                m[t], v[t], wi, Kinv, alpha, length_w, weights)
-        else:
-            IR, quad, tr = _m52opt_query_withz(
-                m[t], v[t], z[t], wi, gi, Kinv, alpha,
-                length_w, inv_len_z, workspace)
-
-        m_new[t] = IR
-        v_new[t] = abs(quad - IR * IR + scale * (1.0 + nugget - tr))
-
-    return m_new, v_new
 
 @njit(cache=True, fastmath=False, inline='never')
 def _U_row(K):

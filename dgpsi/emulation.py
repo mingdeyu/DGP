@@ -1,11 +1,39 @@
 import numpy as np
 from .imputation import imputer
+from .kernel_class import (
+    _check_prediction_input, _check_prediction_lengths, _check_linked_moments, _check_linked_width,
+)
 import copy
 from scipy.spatial.distance import cdist
-from .functions import mice_var
+from .functions import _mixture_variance, mice_var
 from .functions import _ghdiag_log  
 from .vecchia import get_pred_nn
 from contextlib import contextmanager
+
+def _prediction_columns(index):
+    if index is None:
+        return ()
+    index = np.asarray(index)
+    if index.ndim != 1:
+        raise ValueError('Select GP input columns with a one-dimensional index')
+    return np.flatnonzero(index) if index.dtype == np.bool_ else index
+
+
+def _check_dgp_query(x, root_layers):
+    if x.ndim != 2:
+        raise ValueError('The testing input has to be a numpy 2d-array')
+    used = np.zeros(x.shape[1], dtype=bool)
+    kernels = []
+    for layer in root_layers:
+        for node in layer:
+            _check_linked_width(node, len(_prediction_columns(node.input_dim)), len(_prediction_columns(node.connect)))
+            used[node.input_dim] = True
+            if node.connect is not None:
+                used[node.connect] = True
+            kernels.append(node)
+    _check_prediction_input(x if used.all() else x[:, used])
+    _check_prediction_lengths(kernels)
+
 
 class emulator:
     """Class to make predictions from the trained DGP model.
@@ -239,6 +267,7 @@ class emulator:
     def predict_mice_2layer_likelihood(self,x_cand,m):
         """Implement predictions from the trained DGP model with 2 layers (including a likelihood layer) that are required to calculate the MICE criterion.
         """
+        _check_dgp_query(x_cand, (self.all_layer[0],))
         M=len(x_cand)
         layer=self.all_layer[0]
         D=len(layer)
@@ -258,6 +287,7 @@ class emulator:
     def predict_mice(self,x_cand,islikelihood,m):
         """Implement predictions from the trained DGP model that are required to calculate the MICE criterion.
         """
+        _check_dgp_query(x_cand, (state[0] for state in self.all_layer_set))
         S=len(self.all_layer_set)
         M=len(x_cand)
         D=len(self.all_layer[-2]) if islikelihood else len(self.all_layer[-1])
@@ -315,6 +345,7 @@ class emulator:
     def predict_vigf_2layer_likelihood(self,x_cand,index,m):
         """Implement predictions from the trained DGP model with 2 layers (including a likelihood layer) that are required to calculate the VIGF criterion.
         """
+        _check_dgp_query(x_cand, (state[0] for state in self.all_layer_set))
         S=len(self.all_layer_set)
         M=len(x_cand)
         #start calculation
@@ -343,6 +374,7 @@ class emulator:
     def predict_vigf(self,x_cand,index,islikelihood,m):
         """Implement predictions from the trained DGP model that are required to calculate the VIGF criterion.
         """
+        _check_dgp_query(x_cand, (state[0] for state in self.all_layer_set))
         S=len(self.all_layer_set)
         M=len(x_cand)
         N_layer=self.n_layer-1 if islikelihood else self.n_layer
@@ -447,8 +479,7 @@ class emulator:
                    with the number of arrays equal to the number of classes. In the binary classification case, the final sub-set only contains a single array, 
                    representing samples of the probability of class 1.
         """
-        if x.ndim != 2:
-            raise Exception('The testing input has to be a numpy 2d-array')
+        _check_dgp_query(x, (state[0] for state in self.all_layer_set))
         is_cat = False
         if self.all_layer[-1][0].name=='Categorical':
             is_cat = True
@@ -459,9 +490,6 @@ class emulator:
         T = S * sample_size
 
         do_stream_agg = (method == 'mean_var') and (not full_layer) and aggregation
-        if do_stream_agg:
-            likelihood_mean_sum = None
-            likelihood_m2v_sum = None
 
         #start predictions
         mean_pred=[]
@@ -523,6 +551,7 @@ class emulator:
                             m_k,v_k=kernel.linkgp_prediction(m=m_k_in,v=v_k_in,z=z_k_in)
                             likelihood_gp_mean[:,k],likelihood_gp_var[:,k]=m_k,v_k
                         elif kernel.type=='likelihood':
+                            _check_linked_moments(m_k_in, v_k_in)
                             if is_cat:
                                 likelihood_gp_mean[:,:], likelihood_gp_var[:,:] = m_k_in, v_k_in
                             else:  
@@ -554,19 +583,21 @@ class emulator:
 
             # For mean_var+aggregation+full_layer=False, stream aggregate and do not store lists
             if do_stream_agg:
-                if likelihood_mean_sum is None:
-                    likelihood_mean_sum = likelihood_gp_mean.copy()
-                    likelihood_m2v_sum = (likelihood_gp_mean * likelihood_gp_mean + likelihood_gp_var)
+                if s == 0:
+                    mean_origin = likelihood_gp_mean.copy()
+                    mean_offset = np.zeros_like(mean_origin)
+                    variance_sum = likelihood_gp_var.copy()
                 else:
-                    likelihood_mean_sum += likelihood_gp_mean
-                    likelihood_m2v_sum += (likelihood_gp_mean * likelihood_gp_mean + likelihood_gp_var)
+                    delta = (likelihood_gp_mean - mean_origin) - mean_offset
+                    mean_offset += delta / (s + 1)
+                    variance_sum += likelihood_gp_var + (s / (s + 1)) * delta**2
             else:
                 likelihood_mean.append(likelihood_gp_mean)
                 likelihood_variance.append(likelihood_gp_var)
 
         if do_stream_agg:
-            agg_mean = likelihood_mean_sum / S
-            agg_var = (likelihood_m2v_sum / S) - agg_mean * agg_mean
+            agg_mean = mean_origin + mean_offset
+            agg_var = variance_sum / S
             if is_cat:
                 mu, sigma2 = self.all_layer[-1][0].prediction(agg_mean, agg_var)
                 return mu, sigma2
@@ -663,17 +694,16 @@ class emulator:
                 mu_layerwise=[list(mean_n) for mean_n in zip(*mean_pred_layers)]
                 var_layerwise=[list(var_n) for var_n in zip(*variance_pred_layers)]
                 mu=[np.mean(mu_l,axis=0) for mu_l in mu_layerwise]
-                mu2_mean=[np.mean(np.square(mu_l),axis=0) for mu_l in mu_layerwise]
-                var_mean=[np.mean(var_l,axis=0) for var_l in var_layerwise]
-                sigma2=[i+j-k**2 for i,j,k in zip(mu2_mean,var_mean,mu)]
+                sigma2=[_mixture_variance(means, variances)
+                        for means, variances in zip(mu_layerwise, var_layerwise)]
                 if is_cat:
-                    agg_mean, agg_var = np.mean(likelihood_mean,axis=0), np.mean((np.square(likelihood_mean)+likelihood_variance),axis=0)-np.mean(likelihood_mean,axis=0)**2
+                    agg_mean, agg_var = np.mean(likelihood_mean,axis=0), _mixture_variance(likelihood_mean, likelihood_variance)
                     m_agg,v_agg = self.all_layer[-1][0].prediction(m=agg_mean,v=agg_var)
                     mu.append(m_agg)
                     sigma2.append(v_agg)
                 else:
                     mu.append(np.mean(likelihood_mean,axis=0))
-                    sigma2.append(np.mean((np.square(likelihood_mean)+likelihood_variance),axis=0)-np.mean(likelihood_mean,axis=0)**2)
+                    sigma2.append(_mixture_variance(likelihood_mean, likelihood_variance))
             else:
                 if is_cat:
                     mu, sigma2 = [list(x) for x in zip(*(self.all_layer[-1][0].prediction(a, b) for a, b in zip(likelihood_mean, likelihood_variance)))]
@@ -695,6 +725,7 @@ class emulator:
             tuple: a tuple of two 1d-arrays. The first one is the average negative predicted log-likelihood across
             all testing data points. The second one is the negative predicted log-likelihood for each testing data point.
         """
+        _check_dgp_query(x, (state[0] for state in self.all_layer_set))
         if len(self.all_layer[-1])!=1:
             raise Exception('The method is only applicable to a DGP with the final layer formed by only ONE node, which must be a likelihood node.')
         else:
