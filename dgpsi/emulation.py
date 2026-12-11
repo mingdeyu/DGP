@@ -130,7 +130,7 @@ class emulator:
                             kernel.vecch = False
                         kernel.loo_state = False
         
-    def loo(self, X, method=None, sample_size=50, m=30):
+    def loo(self, X, method=None, sample_size=50, m=30, target='response'):
         """Implement the Leave-One-Out cross-validation from a DGP emulator.
 
         Args:
@@ -141,6 +141,8 @@ class emulator:
             sample_size (int, optional): the number of samples to draw for each given imputation if **method** = '`sampling`'.
                  Defaults to `50`.
             m (int, optional): the size of the conditioning set for loo calculations if the GP was built under the Vecchia approximation. Defaults to `30`.
+            target (str, optional): predict a new `response` (default), or the `latent` terminal GP functions.
+                The latent target is not supported for a model ending in a likelihood.
             
         Returns:
             tuple_or_list: 
@@ -152,6 +154,10 @@ class emulator:
             of GP/likelihood nodes in the final layer or the number of classes (when **mode** = '`prob`' and the emulator uses a categorical likelihood). 
             Each element in the list is a 2d-array in which rows correspond to training input positions, and columns represent samples of size **N** * **sample_size**.
         """
+        if target not in ('response', 'latent'):
+            raise ValueError("target must be 'response' or 'latent'")
+        if target == 'latent' and any(node.type == 'likelihood' for node in self.all_layer[-1]):
+            raise ValueError('Latent prediction is not supported for a likelihood-ending DGP')
         if method is None:
             method = 'mean_var'
         isrep = len(X) != len(self.all_layer[0][0].input)
@@ -159,13 +165,13 @@ class emulator:
             X, indices = np.unique(X, return_inverse=True, axis=0)
         m_pred = m+1 if self.vecch else X.shape[0]
         with self.change_vecch_state():
-            final_res = self.predict(X, method=method, sample_size=sample_size, m=m_pred)
+            final_res = self.predict(X, method=method, sample_size=sample_size, m=m_pred, target=target)
         if isrep:
             modified_items = [item[indices, :] for item in final_res]
             final_res = type(final_res)(modified_items)
         return final_res
 
-    def metric(self, x_cand, method='ALM', obj=None, nugget_s=1.,m=50,score_only=False):
+    def metric(self, x_cand, method='ALM', obj=None, nugget_s=1.,m=50,score_only=False,target='latent'):
         """Compute the value of the ALM, MICE, or VIGF criterion for sequential designs.
 
         Args:
@@ -178,6 +184,9 @@ class emulator:
             m (int, optional): the size of the conditioning set for metric calculations if the DGP was built under the Vecchia approximation. Defaults to `50`.
             score_only (bool, optional): whether to return only the scores of ALM or MICE criterion at all design points contained in **x_cand**.
                 Defaults to `False`.
+            target (str, optional): score `latent` GP functions (default), or their `response` including query noise.
+                For likelihood models, score the GPs immediately before the likelihood, without likelihood noise.
+                MICE supports only the latent target.
 
         Returns:
             ndarray_or_tuple: 
@@ -188,20 +197,24 @@ class emulator:
                 of the design points in the candidate design set **x_cand** that have the largest criterion values, which are given by the second array, 
                 across different outputs of the DGP emulator.
         """
+        if target not in ('response', 'latent'):
+            raise ValueError("target must be 'response' or 'latent'")
+        if method == 'MICE' and target != 'latent':
+            raise ValueError('MICE supports only the latent target')
+        response = target == 'response'
         if x_cand.ndim==1:
             raise Exception('The candidate design set has to be a numpy 2d-array.')
-        islikelihood = True if self.all_layer[self.n_layer-1][0].type=='likelihood' else False
+        islikelihood = any(node.type == 'likelihood' for node in self.all_layer[-1])
         #    raise Exception('The method is only applicable to DGPs without likelihood layers.')
         if method == 'ALM':
             if islikelihood:
-                _, sigma2 = self.predict(x=x_cand,full_layer=True, m=m)
-                sigma2 = sigma2[-2]
+                if self.n_layer == 2:
+                    mu, sigma2 = self.predict_vigf_2layer_likelihood(x_cand, None, m, response)
+                else:
+                    mu, sigma2 = self.predict_vigf(x_cand, None, True, m, response)
+                sigma2 = _mixture_variance(mu, sigma2)
             else:
-                _, sigma2 = self.predict(x=x_cand, m=m)
-            #if self.all_layer[self.n_layer-1][0].type=='likelihood':
-            #    _, sigma2 = self.predict(x=x_cand,full_layer=True)
-            #else:
-            #    _, sigma2 = self.predict(x=x_cand)
+                _, sigma2 = self.predict(x=x_cand, m=m, target=target)
             if score_only:
                 return sigma2 
             else:
@@ -251,13 +264,11 @@ class emulator:
                 Dist=cdist(x_cand, X, "euclidean")
                 index=np.argmin(Dist, axis=1)
             if islikelihood and self.n_layer==2:
-                bias, sigma2 = self.predict_vigf_2layer_likelihood(x_cand, index, m=m)
+                bias, sigma2 = self.predict_vigf_2layer_likelihood(x_cand, index, m=m, response=response)
             else:
-                bias, sigma2 = self.predict_vigf(x_cand, index, islikelihood, m=m)
+                bias, sigma2 = self.predict_vigf(x_cand, index, islikelihood, m=m, response=response)
             bias, sigma2 = np.asarray(bias), np.asarray(sigma2)    
-            E1=np.mean(np.square(bias)+6*bias*sigma2+3*np.square(sigma2),axis=0)
-            E2=np.mean(bias+sigma2, axis=0)
-            vigf=E1-E2**2
+            vigf = _mixture_variance(bias + sigma2, 4*(bias*sigma2) + 2*sigma2**2)
             if score_only:
                 return vigf
             else:
@@ -280,7 +291,7 @@ class emulator:
                 z_k_in=x_cand[:,kernel.connect]
             else:
                 z_k_in=None
-            _,v_k=kernel.gp_prediction(x=x_cand[:,kernel.input_dim],z=z_k_in)
+            _,v_k=kernel.gp_prediction(x=x_cand[:,kernel.input_dim],z=z_k_in,response=False)
             variance_pred[:,k]=v_k
         return variance_pred
             
@@ -324,7 +335,7 @@ class emulator:
                             z_k_in=overall_global_test_input[:,kernel.connect]
                         else:
                             z_k_in=None
-                        _,v_k=kernel.linkgp_prediction(m=m_k_in,v=v_k_in,z=z_k_in)
+                        _,v_k=kernel.linkgp_prediction(m=m_k_in,v=v_k_in,z=z_k_in,response=False)
                         variance_pred[:,k]=v_k
                 else:
                     for k in range(n_kerenl):
@@ -342,8 +353,8 @@ class emulator:
             pred_input_set.append(overall_test_input_mean)
         return pred_input_set, variance_pred_set
 
-    def predict_vigf_2layer_likelihood(self,x_cand,index,m):
-        """Implement predictions from the trained DGP model with 2 layers (including a likelihood layer) that are required to calculate the VIGF criterion.
+    def predict_vigf_2layer_likelihood(self,x_cand,index,m,response=True):
+        """Implement predictions from the trained DGP model with 2 layers (including a likelihood layer) for VIGF, or ALM when index is None (return means instead of squared biases).
         """
         _check_dgp_query(x_cand, (state[0] for state in self.all_layer_set))
         S=len(self.all_layer_set)
@@ -364,15 +375,15 @@ class emulator:
                     z_k_in=x_cand[:,kernel.connect]
                 else:
                     z_k_in=None
-                m_k,v_k=kernel.gp_prediction(x=x_cand[:,kernel.input_dim],z=z_k_in)
-                bias_pred[:,k]=(m_k-kernel.output[index,:].flatten())**2
+                m_k,v_k=kernel.gp_prediction(x=x_cand[:,kernel.input_dim],z=z_k_in,response=response)
+                bias_pred[:,k]=m_k if index is None else (m_k-kernel.output[index,:].flatten())**2
                 variance_pred[:,k]=v_k
             bias_pred_set.append(bias_pred)
             variance_pred_set.append(variance_pred)
         return bias_pred_set, variance_pred_set
 
-    def predict_vigf(self,x_cand,index,islikelihood,m):
-        """Implement predictions from the trained DGP model that are required to calculate the VIGF criterion.
+    def predict_vigf(self,x_cand,index,islikelihood,m,response=True):
+        """Implement predictions from the trained DGP model for VIGF, or ALM when index is None (return means instead of squared biases).
         """
         _check_dgp_query(x_cand, (state[0] for state in self.all_layer_set))
         S=len(self.all_layer_set)
@@ -411,11 +422,12 @@ class emulator:
                             z_k_in=overall_global_test_input[:,kernel.connect]
                         else:
                             z_k_in=None
-                        m_k,v_k=kernel.linkgp_prediction(m=m_k_in,v=v_k_in,z=z_k_in)
+                        m_k,v_k=kernel.linkgp_prediction(m=m_k_in,v=v_k_in,z=z_k_in,response=response or l!=N_layer-1)
                         if l!=N_layer-1:
                             overall_test_output_mean[:,k],overall_test_output_var[:,k]=m_k,v_k
                         else:
-                            overall_test_output_mean[:,k],overall_test_output_var[:,k]=(m_k-kernel.output[index,:].flatten())**2,v_k
+                            overall_test_output_mean[:,k]=m_k if index is None else (m_k-kernel.output[index,:].flatten())**2
+                            overall_test_output_var[:,k]=v_k
                     if l!=N_layer-1:
                         overall_test_input_mean,overall_test_input_var=overall_test_output_mean,overall_test_output_var
             bias_pred_set.append(overall_test_output_mean)
@@ -424,7 +436,7 @@ class emulator:
             #input_variance_pred_set.append(overall_test_input_var)
         return bias_pred_set,variance_pred_set
 
-    def predict(self,x,method='mean_var',full_layer=False,sample_size=50,m=50,aggregation=True):
+    def predict(self,x,method='mean_var',full_layer=False,sample_size=50,m=50,aggregation=True,target='response'):
         """Implement predictions from the trained DGP model.
 
         Args:
@@ -438,6 +450,8 @@ class emulator:
             m (int, optional): the size of the conditioning set for predictions if the DGP was built under the Vecchia approximation. Defaults to `50`.
             aggregation (bool, optional): whether to aggregate mean and variance predictions from imputed linked GPs
                 when **method** = '`mean_var`' and **full_layer** = `False`. Defaults to `True`.
+            target (str, optional): predict a new `response` (default), or the `latent` terminal GP functions.
+                The latent target is not supported for a model ending in a likelihood.
             
         Returns:
             tuple_or_list: 
@@ -479,6 +493,10 @@ class emulator:
                    with the number of arrays equal to the number of classes. In the binary classification case, the final sub-set only contains a single array, 
                    representing samples of the probability of class 1.
         """
+        if target not in ('response', 'latent'):
+            raise ValueError("target must be 'response' or 'latent'")
+        if target == 'latent' and any(node.type == 'likelihood' for node in self.all_layer[-1]):
+            raise ValueError('Latent prediction is not supported for a likelihood-ending DGP')
         _check_dgp_query(x, (state[0] for state in self.all_layer_set))
         is_cat = False
         if self.all_layer[-1][0].name=='Categorical':
@@ -548,7 +566,7 @@ class emulator:
                                 z_k_in=overall_global_test_input[:,kernel.connect]
                             else:
                                 z_k_in=None
-                            m_k,v_k=kernel.linkgp_prediction(m=m_k_in,v=v_k_in,z=z_k_in)
+                            m_k,v_k=kernel.linkgp_prediction(m=m_k_in,v=v_k_in,z=z_k_in,response=target=='response')
                             likelihood_gp_mean[:,k],likelihood_gp_var[:,k]=m_k,v_k
                         elif kernel.type=='likelihood':
                             _check_linked_moments(m_k_in, v_k_in)

@@ -925,8 +925,8 @@ def L_matrix_nb(X_ord, NN_rev, NN_count, length, nugget, name):
 
 @njit(cache=True, parallel=True, fastmath=False)
 def U_matrix_ptr(X, NNarray, n_obs, length, nugget, scale, gamma, name):
-    if nugget != 0.0:
-        raise ValueError('U requires nugget=0')
+    if not np.isfinite(nugget) or nugget < 0.0:
+        raise ValueError('U requires a finite, nonnegative nugget')
     n, m = NNarray.shape
 
     data = np.empty(n * m, dtype=np.float64)
@@ -948,6 +948,13 @@ def U_matrix_ptr(X, NNarray, n_obs, length, nugget, scale, gamma, name):
         xi = X[idx_mod, :]
 
         Ki = scale * K_matrix_nb(xi, length, nugget, name)
+        if nugget != 0.0:
+            # Observation and latent copies share the same site's GP nugget.
+            for a in range(m):
+                for b in range(a):
+                    if idx_mod[a] == idx_mod[b]:
+                        Ki[a, b] += scale * nugget
+                        Ki[b, a] += scale * nugget
         add_to_diag_square(Ki, diag_add)
         v = _U_row(Ki)
 
@@ -1165,9 +1172,11 @@ def U_matrix_sp_nb(X, NNarray, scale, length, nugget, name, gamma, rows, cols):
         positions = np.flatnonzero(latent)
         for j, a in enumerate(positions):
             for b in positions[:j]:
-                if np.array_equal(xi[a], xi[b]):
-                    raise np.linalg.LinAlgError('U factor/solve failed: identical latent positions')
+                if ids[a] == ids[b] or (nugget == 0.0 and np.array_equal(xi[a], xi[b])):
+                    raise np.linalg.LinAlgError('U factor/solve failed: singular duplicate latent entries')
         coarse = K_matrix_nb(xi, length, 0.0, name)
+        if nugget != 0.0:
+            coarse += nugget * np.equal.outer(ids % n, ids % n)
         if not _U_coarse_resolved(coarse, pairs, latent):
             continue
         observations = np.where(latent, 0.0, gamma[ids % n])
@@ -1197,161 +1206,41 @@ def cond_mean_vecch(x, z, w1, global_w1, y, scale, length, nugget, name, m, nn_m
     return m
 
 @njit(cache=True, parallel=True)
-def gp_vecch(x,w,NNarray,y,scale,length,nugget,nugget_diag,name):
-    """Make GP predictions with Vecchia approximation.
-    """
-    n_pred, d = x.shape
-    k = NNarray.shape[1]
+def gp_vecch(x,w,NNarray,y,scale,length,nugget,nugget_diag,name,response=True):
+    """Make GP predictions with Vecchia approximation."""
+    n_pred = len(x)
     m_out = np.empty(n_pred)
     v_out = np.empty(n_pred)
-
     for i in prange(n_pred):
-        idx = NNarray[i]    
-        
-        if nugget == 0.0:
-            matched = -1
-            for a in range(k):
-                ia = idx[a]
-                same = True
-                for j in range(d):
-                    if x[i, j] != w[ia, j]:
-                        same = False
-                        break
-                if same:
-                    matched = ia
-                    break
-            if matched >= 0:
-                m_out[i] = y[matched, 0]
-                v_out[i] = 0.0
-                continue
-
-        Xi = np.empty((k + 1, d), dtype=np.float64)
-        yi = np.empty(k, dtype=np.float64)
-
-        for a in range(k):
-            ia = idx[a]
-            yi[a] = y[ia, 0]
-            for j in range(d):
-                Xi[a, j] = w[ia, j]
-        for j in range(d):
-            Xi[k, j] = x[i, j]
-
-        Ki = K_matrix_nb(Xi, length, 0.0, name)
-
-        for a in range(k):
-            ia = idx[a]
-            Ki[a, a] += nugget * nugget_diag[ia]
-        Ki[k, k] += nugget
-
-        Li = np.linalg.cholesky(Ki)
-        forward_solve_inplace(Li, yi, k)
-        s = 0.0
-        for j in range(k):
-            s += Li[k, j] * yi[j]
-        m_out[i] = s
-
-        t = Li[k, k]
-        v_out[i] = scale * (t * t)
+        m_out[i], v_out[i] = _gp_vecch_deterministic_row(
+            x, None, w, None, NNarray, y, scale, length, nugget, nugget_diag, name, i, response)
     return m_out, v_out
 
 
 @njit(cache=True, parallel=True)
-def loo_gp_vecch(x, NNarray, y, scale, length, nugget, nugget_diag, name):
-    """Compute LOO for GP with Vecchia approximation."""
-    n_pred, d = x.shape
-    k = NNarray.shape[1]
-
-    m_out = np.empty(n_pred, dtype=np.float64)
-    v_out = np.empty(n_pred, dtype=np.float64)
-
-    for i in prange(n_pred):
-        idx_row = NNarray[i]
-
-        # Fill in reverse to match idx[::-1]
-        Xi = np.empty((k, d), dtype=np.float64)
-        yi = np.empty(k, dtype=np.float64)
-        nuggeti = np.empty(k, dtype=np.float64)
-
-        t = 0
-        for a in range(k - 1, -1, -1):
-            ia = idx_row[a]
-            yi[t] = y[ia, 0]
-            nuggeti[t] = nugget * nugget_diag[ia]
-            for j in range(d):
-                Xi[t, j] = x[ia, j]
-            t += 1
-
-        Ki = K_matrix_nb(Xi, length, nuggeti, name)
-        Li = np.linalg.cholesky(Ki)
-
-        # mean = Li[-1,:-1] @ (L11^{-1} yi[:-1])  (solve in-place on yi)
-        forward_solve_inplace(Li, yi, k - 1)
-        s = 0.0
-        for j in range(k - 1):
-            s += Li[k - 1, j] * yi[j]
-
-        m_out[i] = s
-        tdiag = Li[k - 1, k - 1]
-        v_out[i] = scale * (tdiag * tdiag)
-
-    return m_out, v_out
-
-@njit(cache=True)
-def gp_vecch_non_parallel(x, w, NNarray, y, scale, length, nugget, nugget_diag, name):
-    """Make GP predictions with Vecchia approximation."""
-    n_pred, d = x.shape
-    k = NNarray.shape[1]
+def loo_gp_vecch(x, NNarray, y, scale, length, nugget, nugget_diag, name, response=True):
+    """Compute whole-site LOO, with individual-response or latent variance."""
+    n_pred = len(x)
+    neighbors = NNarray[:, :0:-1]
     m_out = np.empty(n_pred)
     v_out = np.empty(n_pred)
-
-    for i in range(n_pred):
-        idx = NNarray[i]
-        
-        if nugget == 0.0:
-            matched = -1
-            for a in range(k):
-                ia = idx[a]
-                same = True
-                for j in range(d):
-                    if x[i, j] != w[ia, j]:
-                        same = False
-                        break
-                if same:
-                    matched = ia
-                    break
-            if matched >= 0:
-                m_out[i] = y[matched, 0]
-                v_out[i] = 0.0
-                continue
-
-        Xi = np.empty((k + 1, d), dtype=np.float64)
-        yi = np.empty(k, dtype=np.float64)
-
-        for a in range(k):
-            ia = idx[a]
-            yi[a] = y[ia, 0]
-            for j in range(d):
-                Xi[a, j] = w[ia, j]
-        for j in range(d):
-            Xi[k, j] = x[i, j]
-
-        Ki = K_matrix_nb(Xi, length, 0.0, name)
-
-        for a in range(k):                      
-            ia = idx[a]
-            Ki[a, a] += nugget * nugget_diag[ia]
-        Ki[k, k] += nugget
-
-        Li = np.linalg.cholesky(Ki)
-        forward_solve_inplace(Li, yi, k)       
-        s = 0.0                              
-        for j in range(k):
-            s += Li[k, j] * yi[j]
-        m_out[i] = s
-
-        t = Li[k, k]
-        v_out[i] = scale * (t * t)        
+    for i in prange(n_pred):
+        m_out[i], v_out[i] = _gp_vecch_deterministic_row(
+            x, None, x, None, neighbors, y, scale, length, nugget, nugget_diag, name, i, response)
     return m_out, v_out
+
+
+@njit(cache=True)
+def gp_vecch_non_parallel(x, w, NNarray, y, scale, length, nugget, nugget_diag, name, response=True):
+    """Make GP predictions with Vecchia approximation."""
+    n_pred = len(x)
+    m_out = np.empty(n_pred)
+    v_out = np.empty(n_pred)
+    for i in range(n_pred):
+        m_out[i], v_out[i] = _gp_vecch_deterministic_row(
+            x, None, w, None, NNarray, y, scale, length, nugget, nugget_diag, name, i, response)
+    return m_out, v_out
+
 
 @njit(cache=True)
 def forward_substitute(L_data, L_indices, L_indptr, b):
@@ -1381,7 +1270,7 @@ def forward_substitute(L_data, L_indices, L_indptr, b):
 
 @njit(cache=True, fastmath=False, inline='never')
 def _gp_vecch_deterministic_row(m, z, w1, global_w1, NNarray, y,
-                              scale, length, nugget, nugget_diag, name, t):
+                              scale, length, nugget, nugget_diag, name, t, response=True):
     """Ordinary GP conditional for one exactly deterministic linked-input row.
 
     Only selected neighbours are used. Optional z contains deterministic global
@@ -1391,7 +1280,7 @@ def _gp_vecch_deterministic_row(m, z, w1, global_w1, NNarray, y,
     Dw = w1.shape[1]
     Dz = 0 if z is None else z.shape[1]
     if k == 0:
-        return 0.0, scale * (1.0 + nugget)
+        return 0.0, scale + (scale * nugget if response else 0.0)
 
     if nugget == 0.0:
         for a in range(k):
@@ -1439,7 +1328,9 @@ def _gp_vecch_deterministic_row(m, z, w1, global_w1, NNarray, y,
     for a in range(k):
         mean += c[a] * yi[a]
         explained += c[a] * c[a]
-    variance = 1.0 + nugget - explained
+    variance = 1.0 - explained
+    if response:
+        variance += nugget
     if variance < 0.0:
         
         tolerance = 16.0 * np.finfo(np.float64).eps * k * (1.0 + nugget + explained)
@@ -1449,25 +1340,27 @@ def _gp_vecch_deterministic_row(m, z, w1, global_w1, NNarray, y,
     return mean, scale * variance
 
 @njit
-def _local_linked_moments(sexp, x, m, v, ell, inv_length, L, alpha, K, scale, nugget):
+def _local_linked_moments(sexp, x, m, v, ell, inv_length, L, alpha, K, scale, nugget, response=True):
     guarded = _linked_needs_precision(x, ell, L, alpha, scale, nugget)
     if sexp and guarded:
         W = _se_dd_weights(L, alpha, scale, x, ell)
-        return _se_dd_query(x, m, v, ell, alpha, W, scale, nugget)
+        mean, variance = _se_dd_query(x, m, v, ell, alpha, W, scale, 0.0)
+        return mean, variance + (scale * nugget if response else 0.0)
     limits = _training_bounds(x)
     if not sexp:
         domain = _m52_precision_domain(guarded, nugget)
         if domain is not None and _m52_use_precision(m, v, ell, limits, domain):
             W = _dd_weights(L, alpha, scale)
-            return _m52_dd_query(x, m, v, ell, L, alpha, W, scale, nugget)
+            mean, variance = _m52_dd_query(x, m, v, ell, L, alpha, W, scale, 0.0)
+            return mean, variance + (scale * nugget if response else 0.0)
     inverse = np.ascontiguousarray(chol_inv_eye(K, L, len(x)))
     W = _linked_weights(alpha, inverse, scale, sexp)
     return _linked_query(sexp, x, m, v, ell, inv_length, limits, L, alpha, inverse, W, scale, nugget,
-                         validate=False)
+                         validate=False, response=response)
 
 
 def _linked_vecchia_batch(sexp, m, v, x, neighbors, y, scale, length, nugget, nugget_diag,
-                          validate=True):
+                          validate=True, response=True):
     """Apply the analytical posterior locally to each prediction neighborhood."""
     m = np.asarray(m, dtype=np.float64)
     v = np.asarray(v, dtype=np.float64)
@@ -1492,7 +1385,7 @@ def _linked_vecchia_batch(sexp, m, v, x, neighbors, y, scale, length, nugget, nu
         if k == 0 or not np.any(v[t]):
             mean[t], variance[t] = _gp_vecch_deterministic_row(
                 m, None, x, None, neighbors, y, scale, length, nugget, nugget_diag,
-                'sexp' if sexp else 'matern2.5', t)
+                'sexp' if sexp else 'matern2.5', t, response)
             continue
         idx = neighbors[t]
         sites = np.empty((k, x.shape[1]))
@@ -1506,7 +1399,7 @@ def _linked_vecchia_batch(sexp, m, v, x, neighbors, y, scale, length, nugget, nu
         L = np.linalg.cholesky(K)
         chol_solve_vec_inplace(L, alpha, k)
         mean[t], raw = _local_linked_moments(sexp, sites, m[t], v[t], length, inv_length,
-                                     L, alpha, K, scale, nugget)
+                                     L, alpha, K, scale, nugget, response)
         variance[t] = np.maximum(raw, 0.0)
     return mean, variance
 

@@ -258,7 +258,7 @@ def _ghdiag_log(fct, mu, var, y, q: int = 10, block: int = 8192, max_nodes: int 
 
 ######MICE smooth pred var calculation######
 def mice_var(x, x_extra, input_dim, connect, name, length, scale, nugget, nugget_s):
-    """Calculate smoothed predictive variances of the GP using the candidate design set.
+    """Calculate latent predictive variances with smoothed candidate-set conditioning.
     """
     kernel_input=x[:,input_dim]
     if connect is not None:
@@ -272,11 +272,13 @@ def mice_var(x, x_extra, input_dim, connect, name, length, scale, nugget, nugget
         invL = solve_triangular(L, np.eye(n), lower=True, check_finite=False)
         diag_Rinv = np.sum(invL * invL, axis=0)
         sigma2 = (scale / diag_Rinv).reshape(-1, 1)
-        return sigma2
     except LinAlgError:
         Rinv=pinvh(R,check_finite=False)
         sigma2 = (scale/np.diag(Rinv)).reshape(-1,1)
-        return sigma2
+    sigma2 -= scale * kernel_nugget
+    if not np.all(sigma2 > 0):
+        raise ValueError('MICE latent denominator must be positive')
+    return sigma2
 
 ######helper functions for predictions########
 @njit(cache=True, fastmath=True)
@@ -587,7 +589,7 @@ def K_vec_matern25_nb(X, z):
 @njit(cache=True, fastmath=False, inline='never')
 def _gp_chol_variance(L, r, nugget):
     forward_solve_inplace(L, r, len(r))
-    return 1.0 + nugget - np.dot(r, r)
+    return (1.0 - np.dot(r, r)) + nugget
 
 
 @njit(cache=True)
@@ -602,7 +604,7 @@ def gp_non_parallel(x,w1,Rinv,Rinv_y,scale,nugget,name,Rchol=None):
         if Rchol is None:
             Rinv_ri=np.dot(Rinv,ri)
             r_Rinv_r=np.dot(ri, Rinv_ri)
-            variance = 1.0 + nugget - r_Rinv_r
+            variance = (1.0 - r_Rinv_r) + nugget
         else:
             variance = _gp_chol_variance(Rchol, ri, nugget)
         v[i] = scale * max(variance, 0.0)
@@ -629,7 +631,7 @@ def _gp_layout_core(x,w1,Rinv,Rinv_y,scale,nugget,name,Rchol=None):
         m[i] = np.dot(Rinv_y, ri)
         if Rchol is None:
             r_Rinv_r=quad0(Rinv, ri, n_train)
-            variance = 1.0 + nugget - r_Rinv_r
+            variance = (1.0 - r_Rinv_r) + nugget
         else:
             variance = _gp_chol_variance(Rchol, ri, nugget)
         v[i] = scale * max(variance, 0.0)
@@ -768,7 +770,7 @@ def link_gp_sexp_noz_serial(m, v, w1, Rinv, Rinv_y, scale, inv_len_w, nugget):
     ws=_seopt_workspace(len(w1),d)
     for t in range(p):
         IR,quad,tr=_seopt_query(m[t],v[t],w1,Rinv,Rinv_y,inv_len_w,ws)
-        means[t]=IR;variances[t]=_clip_linked_variance(quad-IR*IR+scale*(1.0+nugget-tr))
+        means[t]=IR;variances[t]=_clip_linked_variance(quad-IR*IR+scale*(1.0-tr)+scale*nugget)
     return means,variances
 
 
@@ -781,7 +783,7 @@ def link_gp_sexp_noz_parallel(m, v, w1, Rinv, Rinv_y, scale, inv_len_w, nugget):
     for t in prange(p):
         ws=_seopt_workspace(len(w1),d)
         IR,quad,tr=_seopt_query(m[t],v[t],w1,Rinv,Rinv_y,inv_len_w,ws)
-        means[t]=IR;variances[t]=_clip_linked_variance(quad-IR*IR+scale*(1.0+nugget-tr))
+        means[t]=IR;variances[t]=_clip_linked_variance(quad-IR*IR+scale*(1.0-tr)+scale*nugget)
     return means,variances
 
 
@@ -793,7 +795,7 @@ def link_gp_sexp_withz_serial(m, v, z, w1, global_w1, Rinv, Rinv_y, scale, inv_l
     ws=_seopt_workspace(len(w1),d)
     for t in range(p):
         IR,quad,tr=_seopt_query_withz(m[t],v[t],z[t],w1,global_w1,Rinv,Rinv_y,inv_len_w,inv_len_z,ws)
-        means[t]=IR;variances[t]=_clip_linked_variance(quad-IR*IR+scale*(1.0+nugget-tr))
+        means[t]=IR;variances[t]=_clip_linked_variance(quad-IR*IR+scale*(1.0-tr)+scale*nugget)
     return means,variances
 
 
@@ -805,7 +807,7 @@ def link_gp_sexp_withz_parallel(m, v, z, w1, global_w1, Rinv, Rinv_y, scale, inv
     for t in prange(p):
         ws=_seopt_workspace(len(w1),d)
         IR,quad,tr=_seopt_query_withz(m[t],v[t],z[t],w1,global_w1,Rinv,Rinv_y,inv_len_w,inv_len_z,ws)
-        means[t]=IR;variances[t]=_clip_linked_variance(quad-IR*IR+scale*(1.0+nugget-tr))
+        means[t]=IR;variances[t]=_clip_linked_variance(quad-IR*IR+scale*(1.0-tr)+scale*nugget)
     return means,variances
 
 
@@ -1219,7 +1221,7 @@ def link_gp_matern25_noz_serial(m, v, w1, Rinv, Rinv_y, scale, length_w, nugget)
         IR, quad, tr = _m52opt_query(m[t], v[t], w1, Rinv, Rinv_y, length_w, workspace)
         m_new[t] = IR
         
-        v_new[t] = _clip_linked_variance(quad - IR * IR + scale * (1.0 + nugget - tr))
+        v_new[t] = _clip_linked_variance(quad - IR * IR + scale * (1.0 - tr) + scale * nugget)
     return m_new, v_new
 
 
@@ -1234,7 +1236,7 @@ def link_gp_matern25_noz_parallel(m, v, w1, Rinv, Rinv_y, scale, length_w, nugge
         workspace = _m52opt_workspace(w1.shape[0], d)
         IR, quad, tr = _m52opt_query(m[t], v[t], w1, Rinv, Rinv_y, length_w, workspace)
         m_new[t] = IR
-        v_new[t] = _clip_linked_variance(quad - IR * IR + scale * (1.0 + nugget - tr))
+        v_new[t] = _clip_linked_variance(quad - IR * IR + scale * (1.0 - tr) + scale * nugget)
     return m_new, v_new
 
 
@@ -1254,7 +1256,7 @@ def link_gp_matern25_withz_serial(m, v, z, w1, global_w1, Rinv, Rinv_y, scale, l
         IR, quad, tr = _m52opt_query_withz(m[t], v[t], z[t], w1, global_w1,
                                          Rinv, Rinv_y, length_w, inv_len_z, workspace)
         m_new[t] = IR
-        v_new[t] = _clip_linked_variance(quad - IR * IR + scale * (1.0 + nugget - tr))
+        v_new[t] = _clip_linked_variance(quad - IR * IR + scale * (1.0 - tr) + scale * nugget)
     return m_new, v_new
 
 
@@ -1270,7 +1272,7 @@ def link_gp_matern25_withz_parallel(m, v, z, w1, global_w1, Rinv, Rinv_y, scale,
         IR, quad, tr = _m52opt_query_withz(m[t], v[t], z[t], w1, global_w1,
                                          Rinv, Rinv_y, length_w, inv_len_z, workspace)
         m_new[t] = IR
-        v_new[t] = _clip_linked_variance(quad - IR * IR + scale * (1.0 + nugget - tr))
+        v_new[t] = _clip_linked_variance(quad - IR * IR + scale * (1.0 - tr) + scale * nugget)
     return m_new, v_new
 
 
@@ -1947,19 +1949,25 @@ def _se_dd_query(x, m, v, ell, alpha, W, scale, nugget):
 
 
 @njit(cache=True)
-def _se_dd_serial(x, m, v, data):
+def _se_dd_serial(x, m, v, data, response=True):
     mean, variance = (np.empty(len(m)), np.empty(len(m)))
+    length, alpha, weights, scale, nugget = data
     for i in range(len(m)):
-        mean[i], raw = _se_dd_query(x, m[i], v[i], *data)
+        mean[i], raw = _se_dd_query(x, m[i], v[i], length, alpha, weights, scale, 0.0)
+        if response:
+            raw += scale * nugget
         variance[i] = _clip_linked_variance(raw)
     return (mean, variance)
 
 
 @njit(cache=True, parallel=True)
-def _se_dd_parallel(x, m, v, data):
+def _se_dd_parallel(x, m, v, data, response=True):
     mean, variance = (np.empty(len(m)), np.empty(len(m)))
+    length, alpha, weights, scale, nugget = data
     for i in prange(len(m)):
-        mean[i], raw = _se_dd_query(x, m[i], v[i], *data)
+        mean[i], raw = _se_dd_query(x, m[i], v[i], length, alpha, weights, scale, 0.0)
+        if response:
+            raw += scale * nugget
         variance[i] = _clip_linked_variance(raw)
     return (mean, variance)
 
@@ -2826,43 +2834,50 @@ def _m52_use_middle_moments(m, v, ell, limits):
 
 @njit(cache=True)
 def _linked_query(sexp, x, m, v, ell, inv, limits, L, a, ri, W, scale, nugget,
-                  precision_weights=None, selected=None, row=0, validate=True):
+                  precision_weights=None, selected=None, row=0, validate=True, response=True):
     if selected is not None and selected[row]:
-        return _m52_dd_query(x, m, v, ell, L, a, precision_weights, scale, nugget)
-    if sexp:
+        mean, variance = _m52_dd_query(x, m, v, ell, L, a, precision_weights, scale, 0.0)
+    elif sexp:
         if nugget <= 1e-09 or (nugget <= 1e-07 and len(ell) <= 2):
-            return _se_projected_query(x, m, v, ell, inv, limits, L, a, W, scale, nugget, validate)
-        return _se_centered_query(x, m, v, inv, L, a, W, scale, nugget, validate)
-    broad = _m52_use_middle_moments(m, v, ell, limits)
-    if not broad:
+            mean, variance = _se_projected_query(x, m, v, ell, inv, limits, L, a, W, scale, 0.0, validate)
+        else:
+            mean, variance = _se_centered_query(x, m, v, inv, L, a, W, scale, 0.0, validate)
+    else:
+        broad = _m52_use_middle_moments(m, v, ell, limits)
         width = 0.0
-        for j in range(len(v)):
-            width = max(width, sqrt(v[j]) * (sqrt(5.0) / ell[j]))
-        if width <= 0.2:
+        if not broad:
+            for j in range(len(v)):
+                width = max(width, sqrt(v[j]) * (sqrt(5.0) / ell[j]))
+        if not broad and width <= 0.2:
             if nugget < 1e-09 and width > 0.0:
-                return _m52_projected_query(x, m, v, ell, L, a, W, scale, nugget)
-            return _m52_centered_query(x, m, v, ell, L, a, W, scale, nugget)
-        if nugget <= 1e-07 and width <= 0.5:
-            return _m52_projected_query(x, m, v, ell, L, a, W, scale, nugget)
-    return _m52_raw_query(m, v, x, ri, a, ell, scale, nugget, broad)
+                mean, variance = _m52_projected_query(x, m, v, ell, L, a, W, scale, 0.0)
+            else:
+                mean, variance = _m52_centered_query(x, m, v, ell, L, a, W, scale, 0.0)
+        elif not broad and nugget <= 1e-07 and width <= 0.5:
+            mean, variance = _m52_projected_query(x, m, v, ell, L, a, W, scale, 0.0)
+        else:
+            mean, variance = _m52_raw_query(m, v, x, ri, a, ell, scale, 0.0, broad)
+    if response:
+        variance += scale * nugget
+    return mean, variance
 
 
 @njit(cache=True)
-def _linked_serial(sexp, x, m, v, data, weights=None, selected=None):
+def _linked_serial(sexp, x, m, v, data, weights=None, selected=None, response=True):
     mu = np.empty(len(m))
     var = np.empty(len(m))
     for i in range(len(m)):
-        mu[i], raw = _linked_query(sexp, x, m[i], v[i], *data, weights, selected, i, False)
+        mu[i], raw = _linked_query(sexp, x, m[i], v[i], *data, weights, selected, i, False, response)
         var[i] = _clip_linked_variance(raw)
     return (mu, var)
 
 
 @njit(cache=True, parallel=True)
-def _linked_parallel(sexp, x, m, v, data, weights=None, selected=None):
+def _linked_parallel(sexp, x, m, v, data, weights=None, selected=None, response=True):
     mu = np.empty(len(m))
     var = np.empty(len(m))
     for i in prange(len(m)):
-        mu[i], raw = _linked_query(sexp, x, m[i], v[i], *data, weights, selected, i, False)
+        mu[i], raw = _linked_query(sexp, x, m[i], v[i], *data, weights, selected, i, False, response)
         var[i] = _clip_linked_variance(raw)
     return (mu, var)
 

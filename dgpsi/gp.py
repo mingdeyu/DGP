@@ -237,7 +237,7 @@ class gp:
         final_struct=copy.deepcopy(self.kernel)
         return [final_struct]
             
-    def metric(self, x_cand, method='MICE',nugget_s=1.,m=50,score_only=False):
+    def metric(self, x_cand, method='MICE',nugget_s=1.,m=50,score_only=False,target='latent'):
         """Compute the value of the ALM, MICE, or VIGF criterion for sequential designs.
 
         Args:
@@ -249,6 +249,8 @@ class gp:
             m (int, optional): the size of the conditioning set for metric calculations if the GP was built under the Vecchia approximation. Defaults to `50`.
             score_only (bool, optional): whether to return only the scores of ALM or MICE criterion at all design points contained in **x_cand**.
                 Defaults to `False`.
+            target (str, optional): score the `latent` GP function (default), or a new `response`.
+                MICE supports only the latent target.
 
         Returns:
             ndarray_or_tuple: 
@@ -259,15 +261,19 @@ class gp:
                 of the design point in the candidate design set **x_cand** that has the largest criterion value, 
                 which is given by the second element.
         """
+        if target not in ('response', 'latent'):
+            raise ValueError("target must be 'response' or 'latent'")
+        if method == 'MICE' and target != 'latent':
+            raise ValueError('MICE supports only the latent target')
         if method == 'ALM':
-            _, sigma2 = self.predict(x=x_cand, m=m)
+            _, sigma2 = self.predict(x=x_cand, m=m, target=target)
             if score_only:
                 return sigma2
             else:
                 idx = np.argmax(sigma2, axis=0)
                 return idx, sigma2[idx,0]
         elif method == 'MICE':
-            _, sigma2 = self.predict(x=x_cand, m=m)
+            _, sigma2 = self.predict(x=x_cand, m=m, target=target)
             sigma2_s = mice_var(x_cand, x_cand, self.kernel.input_dim, self.kernel.connect, self.kernel.name, self.kernel.length, self.kernel.scale, self.kernel.nugget[0], nugget_s)
             mice_val = sigma2/sigma2_s
             if score_only:
@@ -283,16 +289,16 @@ class gp:
             else:
                 Dist=cdist(x_cand, self.X, "euclidean")
                 index=np.argmin(Dist, axis=1)
-            mu, sigma2 = self.predict(x=x_cand, m=m)
+            mu, sigma2 = self.predict(x=x_cand, m=m, target=target)
             bias=(mu-self.Y[index,:])**2
-            vigf=4*sigma2*bias+2*sigma2**2
+            vigf=4*(sigma2*bias)+2*sigma2**2
             if score_only:
                 return vigf
             else:
                 idx = np.argmax(vigf, axis=0)
                 return idx, vigf[idx,0]
 
-    def loo(self, method='mean_var', sample_size=50, m=30):
+    def loo(self, method='mean_var', sample_size=50, m=30, target='response'):
         """Implement the Leave-One-Out cross-validation of a GP model.
 
         Args:
@@ -301,6 +307,8 @@ class gp:
             sample_size (int, optional): the number of samples to draw from the predictive distribution of
                  GP if **method** = '`sampling`'. Defaults to `50`.
             m (int, optional): the size of the conditioning set for loo calculations if the GP was built under the Vecchia approximation. Defaults to `30`.
+            target (str, optional): predict one new `response` (default), or the `latent` GP function.
+                All responses at a held-out site are excluded, including any replicates.
 
         Returns:
             tuple_or_ndarray: 
@@ -311,12 +319,14 @@ class gp:
             if the argument **method** = '`sampling`', a numpy 2d-array is returned. The array has its rows corresponding to to training data positions 
                 and columns corresponding to `sample_size` number of samples drawn from the predictive distribution of GP.
         """
+        if target not in ('response', 'latent'):
+            raise ValueError("target must be 'response' or 'latent'")
         if self.vecch:
             X_scale = self.X/self.kernel.length
             NNarray = get_pred_nn(X_scale, X_scale, m+1, method=self.kernel.nn_method)
             NNarray = _loo_target_first_inplace(NNarray)
             nugget_diag = self.W_diag
-            mu,sigma2 = loo_gp_vecch(self.X, NNarray, self.Y, self.kernel.scale[0], self.kernel.length, self.kernel.nugget[0],nugget_diag, self.kernel.name)
+            mu,sigma2 = loo_gp_vecch(self.X, NNarray, self.Y, self.kernel.scale[0], self.kernel.length, self.kernel.nugget[0],nugget_diag, self.kernel.name, response=target=='response')
             mu,sigma2 = mu.reshape(-1,1), sigma2.reshape(-1,1)
         else:
             scale = self.kernel.scale
@@ -324,7 +334,9 @@ class gp:
             Rinv_y = self.kernel.Rinv_y[:,np.newaxis]
             sigma2 = (1/np.diag(Rinv)).reshape(-1,1)
             mu = self.Y - Rinv_y*sigma2
-            sigma2 = scale*sigma2
+            sigma2 = scale*(sigma2 - self.kernel.nugget[0]*self.W_diag[:,None])
+            if target == 'response':
+                sigma2 += scale*self.kernel.nugget[0]
         if method=='mean_var':
             if self.indices is None:
                 return mu, sigma2
@@ -337,7 +349,7 @@ class gp:
             else:
                 return samples[self.indices,:]
 
-    def predict(self,x,method='mean_var',sample_size=50,m=50):
+    def predict(self,x,method='mean_var',sample_size=50,m=50,target='response'):
         """Implement predictions from the trained GP model.
 
         Args:
@@ -348,6 +360,7 @@ class gp:
             sample_size (int, optional): the number of samples to draw from the predictive distribution of
                  GP if **method** = '`sampling`'. Defaults to `50`.
             m (int, optional): the size of the conditioning set for predictions if the GP was built under the Vecchia approximation. Defaults to `50`.
+            target (str, optional): predict a new `response` (default), or the `latent` GP function without query noise.
 
         Returns:
             tuple_or_ndarray: 
@@ -363,6 +376,8 @@ class gp:
                 the array has its rows corresponding to testing positions and columns corresponding to
                 `sample_size` number of samples drawn from the predictive distribution of GP.
         """
+        if target not in ('response', 'latent'):
+            raise ValueError("target must be 'response' or 'latent'")
         if x.ndim != 2:
             raise Exception('The testing input has to be a numpy 2d-array')
         M=x.shape[0]
@@ -374,7 +389,7 @@ class gp:
 
         self.kernel.pred_m = m
 
-        mu,sigma2=self.kernel.gp_prediction(x=x[:,self.kernel.input_dim],z=z_k_in)
+        mu,sigma2=self.kernel.gp_prediction(x=x[:,self.kernel.input_dim],z=z_k_in,response=target=='response')
 
         mu = mu.reshape(-1, 1)
         sigma2 = sigma2.reshape(-1, 1)

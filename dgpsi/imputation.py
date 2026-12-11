@@ -222,14 +222,14 @@ class imputer:
                         ord =  target_kernel.ord               
                         invGamma = 1.0/np.exp(lk.input[:,1])
                         invd = 1/(np.bincount(lk.rep, weights=invGamma, minlength=X.shape[0])[ord])
-                        U_sp_latent, U_sp_obs_latent = U_matrix_sp_nb(X[ord], target_kernel.imp_NNarray, target_kernel.scale[0], target_kernel.length, 0.0, target_kernel.name, invd, target_kernel.imp_pointer_row, target_kernel.imp_pointer_col)
+                        U_sp_latent, U_sp_obs_latent = U_matrix_sp_nb(X[ord], target_kernel.imp_NNarray, target_kernel.scale[0], target_kernel.length, target_kernel.nugget[0], target_kernel.name, invd, target_kernel.imp_pointer_row, target_kernel.imp_pointer_col)
                         f=lk.posterior_vecch(idx=idx, U_sp_l=U_sp_latent, U_sp_ol=U_sp_obs_latent, ord=ord, rev_ord=target_kernel.rev_ord, invd=invd, invg=invGamma)
                         #U_sp_latent, U_sp_obs_latent= U_matrix_sp_rep(X[target_kernel.ord], target_kernel.imp_NNarray, target_kernel.rep_hetero, target_kernel.ord, target_kernel.scale[0], target_kernel.length, target_kernel.nugget[0], target_kernel.name, Gamma, target_kernel.imp_pointer_row, target_kernel.imp_pointer_col)
                         #f = linked_upper_kernels[0].posterior_vecch(idx=idx, U_sp_l=U_sp_latent, U_sp_ol=U_sp_obs_latent, ord=target_kernel.ord, rev_ord=target_kernel.rev_ord)    
                     else:
                         ord =  target_kernel.ord
                         Gamma = np.exp(lk.input[:,1])[ord]
-                        U_sp_latent, U_sp_obs_latent = U_matrix_sp_nb(X[ord], target_kernel.imp_NNarray, target_kernel.scale[0], target_kernel.length, 0.0, target_kernel.name, Gamma, target_kernel.imp_pointer_row, target_kernel.imp_pointer_col)
+                        U_sp_latent, U_sp_obs_latent = U_matrix_sp_nb(X[ord], target_kernel.imp_NNarray, target_kernel.scale[0], target_kernel.length, target_kernel.nugget[0], target_kernel.name, Gamma, target_kernel.imp_pointer_row, target_kernel.imp_pointer_col)
                         f=lk.posterior_vecch(idx=idx, U_sp_l=U_sp_latent, U_sp_ol=U_sp_obs_latent, ord=ord, rev_ord=target_kernel.rev_ord)
                 else:
                     #np.fill_diagonal(covariance, target_kernel.scale)

@@ -218,7 +218,7 @@ class lgp:
                         if cont.type=='dgp':
                             (cont.imp).key_stats()
     
-    def predict(self,x,method='mean_var',full_layer=False,sample_size=50,m=50):
+    def predict(self,x,method='mean_var',full_layer=False,sample_size=50,m=50,target='response'):
         """Implement predictions from the linked (D)GP model.
 
         Args:
@@ -242,6 +242,9 @@ class lgp:
             sample_size (int, optional): the number of samples to draw for each given imputation if **method** = '`sampling`'.
                 Defaults to `50`.
             m (int, optional): the size of the conditioning set for predictions if the DGP was built under the Vecchia approximation. Defaults to `50`.
+            target (str_or_list, optional): `response` (default) or `latent`, broadcast to all components,
+                or a nested list matching **all_layer**. Each choice applies before downstream propagation.
+                Latent targets are unsupported for components ending in a likelihood.
             
         Returns:
             tuple_or_list: 
@@ -269,6 +272,20 @@ class lgp:
                        corresponding to samples of size **N** * **sample_size**.
 
         """
+        if isinstance(target, str):
+            target = [[target for _ in layer] for layer in self.all_layer]
+        elif not isinstance(target, list) or not have_same_shape(self.all_layer, target):
+            raise ValueError('target must be a string or a nested list matching all_layer')
+        response = []
+        for layer, targets in zip(self.all_layer, target):
+            response_layer = []
+            for model, choice in zip(layer, targets):
+                if choice not in ('response', 'latent'):
+                    raise ValueError("target must contain only 'response' or 'latent'")
+                if choice == 'latent' and model.type == 'dgp' and any(node.type == 'likelihood' for node in model.structure[-1]):
+                    raise ValueError('Latent prediction is not supported for a likelihood-ending DGP')
+                response_layer.append(choice == 'response')
+            response.append(response_layer)
         if not isinstance(x, list):
             x = [x] + [[None] * n for n in self.num_model]
         if len(x) != self.L:
@@ -310,9 +327,9 @@ class lgp:
                             raise Exception('When an emulator is in the first layer, local_input_idx must be a 1d-array.') 
                         input_lk=x[l][:,model.local_input_idx]
                         if model.type=='gp':
-                            m_lk, v_lk = self.gp_pred(input_lk,None,None,None,model.structure,m)
+                            m_lk, v_lk = self.gp_pred(input_lk,None,None,None,model.structure,m,response=response[l][k])
                         elif model.type=='dgp':
-                            _, _, m_lk, v_lk = self.dgp_pred(input_lk,None,None,None,model.structure,m)
+                            _, _, m_lk, v_lk = self.dgp_pred(input_lk,None,None,None,model.structure,m,response=response[l][k])
                         m_l.append(m_lk)
                         v_l.append(v_lk)
                         if method=='sampling' and full_layer:
@@ -353,12 +370,12 @@ class lgp:
                                     v_input_lk.append( v_l_next[i][:,idx] )
                             m_input_lk, v_input_lk = np.concatenate(m_input_lk, axis=1), np.concatenate(v_input_lk, axis=1)
                         if model.type=='gp':
-                            m_lk, v_lk=self.gp_pred(input_lk,m_input_lk,v_input_lk,external_input_lk,model.structure,m)
+                            m_lk, v_lk=self.gp_pred(input_lk,m_input_lk,v_input_lk,external_input_lk,model.structure,m,response=response[l][k])
                             if method=='sampling':
                                 row_num, col_num = np.shape(m_lk)
                                 sample_lk=np.random.normal(m_lk,np.sqrt(v_lk),size=(sample_size, row_num, col_num)).transpose(2,1,0)
                         elif model.type=='dgp':
-                            m_one_before_lk, v_one_before_lk, m_lk, v_lk = self.dgp_pred(input_lk,m_input_lk,v_input_lk,external_input_lk,model.structure,m)
+                            m_one_before_lk, v_one_before_lk, m_lk, v_lk = self.dgp_pred(input_lk,m_input_lk,v_input_lk,external_input_lk,model.structure,m,response=response[l][k])
                             if method=='sampling':
                                 row_num, col_num = np.shape(m_lk)
                                 sample_lk=np.empty((col_num, row_num, sample_size))
@@ -399,9 +416,9 @@ class lgp:
                                 v_input_lk.append( v_l_next[i][:,idx] )
                         m_input_lk, v_input_lk = np.concatenate(m_input_lk, axis=1), np.concatenate(v_input_lk, axis=1)
                         if model.type=='gp':
-                            m_lk, v_lk = self.gp_pred(None,m_input_lk,v_input_lk,external_input_lk,model.structure,m)
+                            m_lk, v_lk = self.gp_pred(None,m_input_lk,v_input_lk,external_input_lk,model.structure,m,response=response[l][k])
                         elif model.type=='dgp':
-                            _, _, m_lk, v_lk = self.dgp_pred(None,m_input_lk,v_input_lk,external_input_lk,model.structure,m)
+                            _, _, m_lk, v_lk = self.dgp_pred(None,m_input_lk,v_input_lk,external_input_lk,model.structure,m,response=response[l][k])
                         m_l.append(m_lk)
                         v_l.append(v_lk)
                         if method=='sampling' and full_layer:
@@ -444,19 +461,19 @@ class lgp:
             return samples
 
     @staticmethod
-    def gp_pred(x,m,v,z,structure,m_pred):
+    def gp_pred(x,m,v,z,structure,m_pred,response=True):
         """Compute predictive mean and variance from a GP emulator when the testing input is either deterministic or normally distributed.
         """
         structure.pred_m = m_pred
         if x is None:
-            m,v=structure.linkgp_prediction(m=m,v=v,z=z)
+            m,v=structure.linkgp_prediction(m=m,v=v,z=z,response=response)
         else:
             _check_deterministic_query(x, z, (structure,))
-            m,v=structure.gp_prediction(x=x,z=z)
+            m,v=structure.gp_prediction(x=x,z=z,response=response)
         return m.reshape(-1,1),v.reshape(-1,1)
     
     @staticmethod
-    def dgp_pred(x,m,v,z,structure,pred_m):
+    def dgp_pred(x,m,v,z,structure,pred_m,response=True):
         """Compute predictive mean and variance from a DGP (DGP+likelihood) emulator when the testing input is either deterministic or normally distributed.
         """
         if x is not None:
@@ -493,15 +510,15 @@ class lgp:
                                 D=np.shape(m)[1]
                                 idx1,idx2=kernel.connect[kernel.connect<=(D-1)],kernel.connect[kernel.connect>(D-1)]
                                 if idx1.size==0:
-                                    m_k,v_k=kernel.linkgp_prediction(m=m_k_in,v=v_k_in,z=z[:,idx2-D])
+                                    m_k,v_k=kernel.linkgp_prediction(m=m_k_in,v=v_k_in,z=z[:,idx2-D],response=response)
                                 elif idx2.size==0:
-                                    m_k,v_k=kernel.linkgp_prediction_full(m=m_k_in,v=v_k_in,m_z=m[:,idx1],v_z=v[:,idx1],z=None)
+                                    m_k,v_k=kernel.linkgp_prediction_full(m=m_k_in,v=v_k_in,m_z=m[:,idx1],v_z=v[:,idx1],z=None,response=response)
                                 else:
-                                    m_k,v_k=kernel.linkgp_prediction_full(m=m_k_in,v=v_k_in,m_z=m[:,idx1],v_z=v[:,idx1],z=z[:,idx2-D])
+                                    m_k,v_k=kernel.linkgp_prediction_full(m=m_k_in,v=v_k_in,m_z=m[:,idx1],v_z=v[:,idx1],z=z[:,idx2-D],response=response)
                             else:
-                                m_k,v_k=kernel.linkgp_prediction(m=m_k_in,v=v_k_in,z=x[:,kernel.connect])
+                                m_k,v_k=kernel.linkgp_prediction(m=m_k_in,v=v_k_in,z=x[:,kernel.connect],response=response)
                         else:
-                            m_k,v_k=kernel.linkgp_prediction(m=m_k_in,v=v_k_in,z=None)
+                            m_k,v_k=kernel.linkgp_prediction(m=m_k_in,v=v_k_in,z=None,response=response)
                         likelihood_gp_mean[:,k],likelihood_gp_var[:,k]=m_k,v_k
                     elif kernel.type=='likelihood':
                         _check_linked_moments(m_k_in, v_k_in)

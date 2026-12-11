@@ -62,7 +62,7 @@ def _check_linked_width(node, local_width, global_width):
         raise ValueError('Query dimensions must agree with the trained GP')
 
 
-def _dense_linked_prediction(node, m, v, parallel):
+def _dense_linked_prediction(node, m, v, parallel, response=True):
     """Reuse fitted weights until the training arrays or hyperparameters change."""
     arrays = (node.input, node.global_input, node.Rchol, node.Rinv_y, node.Rinv)
     scale, nugget = float(node.scale[0]), float(node.nugget[0])
@@ -93,7 +93,7 @@ def _dense_linked_prediction(node, m, v, parallel):
     x = cache['sites']
     if 'se_precision' in cache:
         predict = _se_dd_parallel if parallel else _se_dd_serial
-        return predict(x, m, v, cache['se_precision'])
+        return predict(x, m, v, cache['se_precision'], response)
     predict = _linked_parallel if parallel else _linked_serial
     data = cache['data']
     if cache['domain'] is not None:
@@ -102,11 +102,11 @@ def _dense_linked_prediction(node, m, v, parallel):
         if np.any(selected):
             if 'matern_weights' not in cache:
                 cache['matern_weights'] = _dd_weights(chol, alpha, scale)
-            return predict(sexp, x, m, v, data, cache['matern_weights'], selected)
-    return predict(sexp, x, m, v, data)
+            return predict(sexp, x, m, v, data, cache['matern_weights'], selected, response)
+    return predict(sexp, x, m, v, data, response=response)
 
 
-def _linkgp_prediction(node, m, v, z, global_moments=None):
+def _linkgp_prediction(node, m, v, z, global_moments=None, response=True):
     """Predict from local, Gaussian global, and fixed global inputs in training-column order."""
     m_z, v_z = (None, None) if global_moments is None else global_moments
     if m_z is not None:
@@ -117,6 +117,7 @@ def _linkgp_prediction(node, m, v, z, global_moments=None):
         sites = node.input if node.global_input is None else np.column_stack((node.input, node.global_input))
         length = np.broadcast_to(node.length, sites.shape[1]).astype(np.float64)
         if not node.vecch:
+            query_nugget = node.nugget[0] if response else 0.0
             split = m.shape[1]
             local = length[:split]
             if node.name == 'sexp':
@@ -130,16 +131,16 @@ def _linkgp_prediction(node, m, v, z, global_moments=None):
             else:
                 predict = link_gp_matern25_withz_parallel if parallel else link_gp_matern25_withz_serial
             if z is None:
-                return predict(m, v, sites, node.Rinv, node.Rinv_y, node.scale[0], local, node.nugget[0])
+                return predict(m, v, sites, node.Rinv, node.Rinv_y, node.scale[0], local, query_nugget)
             return predict(m, v, z, sites[:, :split], sites[:, split:], node.Rinv, node.Rinv_y,
-                           node.scale[0], local, 1. / length[split:], node.nugget[0])
+                           node.scale[0], local, 1. / length[split:], query_nugget)
     if z is not None:
         m = np.concatenate((m, z), axis=1)
         v = np.concatenate((v, np.zeros_like(z)), axis=1)
     m = np.ascontiguousarray(m, dtype=np.float64)
     v = np.ascontiguousarray(v, dtype=np.float64)
     if not node.vecch:
-        return _dense_linked_prediction(node, m, v, parallel)
+        return _dense_linked_prediction(node, m, v, parallel, response)
     if len(m) == 0:
         return np.empty(0), np.empty(0)
     neighbors = get_pred_nn(m / length, sites / length, node.pred_m, method=node.nn_method)
@@ -147,7 +148,7 @@ def _linkgp_prediction(node, m, v, z, global_moments=None):
         neighbors = _loo_exclude_inplace(neighbors)
     predict = link_gp_vecchia_parallel if parallel else link_gp_vecchia_serial
     return predict(node.name == 'sexp', m, v, sites, neighbors, node.output,
-                   node.scale[0], length, node.nugget[0], node.W_diag, validate=False)
+                   node.scale[0], length, node.nugget[0], node.W_diag, validate=False, response=response)
 
 
 class kernel:
@@ -535,13 +536,15 @@ class kernel:
             # X is guaranteed to exist because need_X_for_ptr -> True above
             X_ord = X[self.ord]
 
-            NNs = _loo_exclude_inplace(get_pred_nn(X_ord, X_ord, self.m))   # (n, m-1)
             n = X_ord.shape[0]
+            # Include this site's observation and at most one variable per other site.
+            m_imp = min(max(1, 2 * self.m), n)
+            NNs = _loo_exclude_inplace(get_pred_nn(X_ord, X_ord, m_imp))  # (n, m_imp-1)
 
             prev = NNs < np.arange(n)[:, None]
             NNs[prev] += n
 
-            imp = np.empty((n, self.m + 1), dtype=np.int32)  # 2 + (m-1) columns
+            imp = np.empty((n, m_imp + 1), dtype=np.int32)  # target + m_imp conditioning variables
             base = np.arange(n, dtype=np.int32)
             imp[:, 0] = base + n
             imp[:, 1] = base
@@ -873,7 +876,7 @@ class kernel:
         para=np.concatenate((self.scale,self.length,self.nugget))
         self.para_path=np.vstack((self.para_path,para))
 
-    def gp_prediction(self,x,z):
+    def gp_prediction(self,x,z,response=True):
         """Make GP predictions. 
 
         Args:
@@ -887,6 +890,7 @@ class kernel:
         Returns:
             tuple: a tuple of two 1d-arrays giving the means and variances at the testing input data positions. 
         """
+        query_nugget = self.nugget[0] if response else 0.0
         num_x, num_thread = x.shape[0], get_thread()
         parallel = True if num_x > num_thread else False
         if self.vecch:
@@ -900,9 +904,9 @@ class kernel:
                 NNarray = _loo_exclude_inplace(NNarray)
             nugget_diag = self.W_diag
             if parallel:
-                m,v = gp_vecch(x,w,NNarray,self.output,self.scale[0],self.length,self.nugget[0],nugget_diag,self.name)
+                m,v = gp_vecch(x,w,NNarray,self.output,self.scale[0],self.length,self.nugget[0],nugget_diag,self.name,response)
             else:
-                m,v = gp_vecch_non_parallel(x,w,NNarray,self.output,self.scale[0],self.length,self.nugget[0],nugget_diag,self.name)
+                m,v = gp_vecch_non_parallel(x,w,NNarray,self.output,self.scale[0],self.length,self.nugget[0],nugget_diag,self.name,response)
         else:
             if z is not None:
                 x = np.concatenate((x, z), 1) / self.length                      
@@ -911,12 +915,12 @@ class kernel:
                 x = x / self.length                                      
                 w = self.input / self.length
             if parallel:
-                m,v=gp(x,w,self.Rinv,self.Rinv_y,self.scale[0],self.nugget[0],self.name,self.Rchol)
+                m,v=gp(x,w,self.Rinv,self.Rinv_y,self.scale[0],query_nugget,self.name,self.Rchol)
             else:
-                m,v=gp_non_parallel(x,w,self.Rinv,self.Rinv_y,self.scale[0],self.nugget[0],self.name,self.Rchol)
+                m,v=gp_non_parallel(x,w,self.Rinv,self.Rinv_y,self.scale[0],query_nugget,self.name,self.Rchol)
         return m,v
 
-    def linkgp_prediction(self,m,v,z):
+    def linkgp_prediction(self,m,v,z,response=True):
         """Make linked GP predictions. 
 
         Args:
@@ -938,9 +942,9 @@ class kernel:
         fixed = 0 if z is None else _check_prediction_input(z, len(m))
         _check_linked_width(self, local, fixed)
         _check_prediction_lengths((self,))
-        return _linkgp_prediction(self, m, v, z)
+        return _linkgp_prediction(self, m, v, z, response=response)
 
-    def linkgp_prediction_full(self,m,v,m_z,v_z,z):
+    def linkgp_prediction_full(self,m,v,m_z,v_z,z,response=True):
         """Make linked GP predictions with additional input also generated by GPs/DGPs. 
 
         Args:
@@ -954,6 +958,7 @@ class kernel:
             v_z (ndarray): a numpy 2d-array that contains predictive variances of additional input testing data from GPs.
             z (ndarray): a numpy 2d-array that contains additional input testing data from the global testing input that are
                 not from GPs. Set to `None` if the argument **connect** is None. 
+            response (bool, optional): include query noise in the output variance. Defaults to `True`.
 
         Returns:
             tuple: a tuple of two 1d-arrays giving the means and variances at the testing input data positions (that are 
@@ -966,7 +971,7 @@ class kernel:
         uncertain = 0 if m_z is None else _check_linked_moments(m_z, v_z, rows=len(m))
         _check_linked_width(self, local, uncertain + fixed)
         _check_prediction_lengths((self,))
-        return _linkgp_prediction(self, m, v, z, (m_z, v_z))
+        return _linkgp_prediction(self, m, v, z, (m_z, v_z), response=response)
 
     def compute_stats(self):
         """Compute and store key statistics for the GP predictions
